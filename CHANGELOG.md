@@ -8,6 +8,7 @@
 - The log shows which certificate each port had before, and warns when an unrelated one was replaced.
 - When a script stops before it can log why, the email has the end of its output.
 - Directions for a PFX that did not come from Let's Encrypt.
+- The tests remove every throwaway certificate they make. The 1.2 tests left copies named `CN=demo.test` in your own user's Intermediate store. They do no harm and can be deleted.
 
 ## 1.2 (2026-12-28)
 
