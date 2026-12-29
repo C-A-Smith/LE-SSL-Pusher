@@ -1,0 +1,31 @@
+{
+  "Defaults": {
+    "DataPath": "C:\\ProgramData\\CertDeploy",
+    "AlertFrom": "alerts@domain.tld",
+    "AlertTo": ["admin@domain.tld"]
+  },
+  "Deployments": [
+    {
+      "Name": "wcd-wildcard",
+      "Enabled": true,
+      "Source": "LocalPfx",
+      "LocalPfx": "C:\\ProgramData\\CertDeploy\\wcd-wildcard.pfx",
+      "PasswordFile": "C:\\ProgramData\\CertDeploy\\wcd-wildcard.password.xml",
+      "Servers": ["wcd.domain.tld", "sub1.wcd.domain.tld"],
+      "UpdateRdp": true,
+      "UpdateIisPorts": true,
+      "LetsEncrypt": {
+        "Names": ["*.wcd.domain.tld", "wcd.domain.tld"],
+        "DnsAlias": "acme-wcd.spare-domain.tld"
+      }
+    },
+    {
+      "Name": "certkit-example",
+      "Enabled": false,
+      "Bucket": "certkit-bckt",
+      "StorageKey": "certificate-akey/host.domain.tld.ec.pfx",
+      "Servers": ["host.domain.tld"],
+      "Ports": [443]
+    }
+  ]
+}

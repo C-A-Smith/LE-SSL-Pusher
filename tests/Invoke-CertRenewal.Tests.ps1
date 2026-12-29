@@ -1,0 +1,184 @@
+# Invoke-CertRenewal.Tests.ps1
+# Copyright (c) 2026 Clint Smith
+# MIT License. See the LICENSE file. Keep this notice when you share or change this file.
+
+# Pester 3.4, Windows PowerShell 5.1. Child scripts and Microsoft Graph are mocked; no email is sent.
+$scriptPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'Invoke-CertRenewal.ps1'
+$workDir = Join-Path $env:TEMP "certdeploy_$([guid]::NewGuid().ToString('N'))"
+New-Item -ItemType Directory -Path $workDir | Out-Null
+. (Join-Path $PSScriptRoot 'TestHelpers.ps1')
+$pfx = Join-Path $workDir 'demo.pfx'
+$pwFile = Join-Path $workDir 'demo.password.xml'
+$config = Save-TestConfig 'run.json' @(@{ Name = 'demo'; Source = 'LocalPfx'; LocalPfx = $pfx; PasswordFile = $pwFile; Servers = @('localhost') }) @{ AlertFrom = 'alerts@demo.test'; AlertTo = @('admin@demo.test') }
+. $scriptPath -DataPath $workDir -ConfigPath $config
+$InformationPreference = 'SilentlyContinue'
+
+$n = Get-Date
+$monday = [datetime]'2027-01-04T03:00:00'
+$tuesday = [datetime]'2027-01-05T03:00:00'
+$good = @([pscustomobject]@{ Name = 'demo'; NotBefore = $tuesday.AddDays(-10); NotAfter = $tuesday.AddDays(80); Problem = '' })
+$low = @([pscustomobject]@{ Name = 'demo'; NotBefore = $tuesday.AddDays(-80); NotAfter = $tuesday.AddDays(10); Problem = '' })
+$unreadable = @([pscustomobject]@{ Name = 'demo'; NotBefore = $null; NotAfter = $null; Problem = 'PFX file not found' })
+
+try {
+	Describe 'Test-LowLife' {
+		It '90-day cert, 23 days left' { Test-LowLife -NotBefore $n.AddDays(-67) -NotAfter $n.AddDays(23) -Now $n | Should Be $false }
+		It '90-day cert, 22 days left' { Test-LowLife -NotBefore $n.AddDays(-68) -NotAfter $n.AddDays(22) -Now $n | Should Be $true }
+		It '45-day cert at its renewal point' { Test-LowLife -NotBefore $n.AddDays(-30) -NotAfter $n.AddDays(15) -Now $n | Should Be $false }
+		It 'expired cert' { Test-LowLife -NotBefore $n.AddDays(-90) -NotAfter $n.AddDays(-1) -Now $n | Should Be $true }
+	}
+
+	Describe 'Get-RunSummary' {
+		It 'is quiet on a good Tuesday' {
+			$s = Get-RunSummary -RequestExit 0 -DeployExit 0 -Certificates $good -Now $tuesday
+			$s.Send | Should Be $false
+			$s.Failed | Should Be $false
+		}
+		It 'sends status on Monday' {
+			$s = Get-RunSummary -RequestExit 0 -DeployExit 0 -Certificates $good -Now $monday
+			$s.Send | Should Be $true
+			$s.Subject | Should Match '^Certificates OK'
+			$s.Body | Should Match 'demo'
+			$s.Body | Should Match '2027-03-26'
+		}
+		It 'sends on a failed request' {
+			$s = Get-RunSummary -RequestExit 1 -DeployExit 0 -Certificates $good -Now $tuesday -Detail 'DNS problem'
+			$s.Send | Should Be $true
+			$s.Subject | Should Match '^Certificate problem'
+			$s.Body | Should Match 'DNS problem'
+		}
+		It 'sends on a server that does not present the certificate' { (Get-RunSummary -RequestExit 0 -DeployExit 2 -Certificates $good -Now $tuesday).Subject | Should Match '^Certificate problem' }
+		It 'sends on a low certificate' { (Get-RunSummary -RequestExit 0 -DeployExit 0 -Certificates $low -Now $tuesday).Subject | Should Match '^Certificate problem' }
+		It 'sends on an unreadable certificate' {
+			$s = Get-RunSummary -RequestExit 0 -DeployExit 0 -Certificates $unreadable -Now $tuesday
+			$s.Subject | Should Match '^Certificate problem'
+			$s.Body | Should Match 'PFX file not found'
+		}
+		It 'treats no certificates as a problem' { (Get-RunSummary -RequestExit 0 -DeployExit 0 -Certificates @() -Now $tuesday).Failed | Should Be $true }
+	}
+
+	Describe 'Invoke-RenewalRun' {
+		$script:requestExit = 0
+		Mock Invoke-ChildScript { $script:requestExit } -ParameterFilter { $Script -like '*Request-LetsEncryptCert.ps1' }
+		Mock Invoke-ChildScript { 0 } -ParameterFilter { $Script -like '*DeploySSLCert.ps1' }
+		Mock Get-DeploymentCertificate { $good }
+		Mock Send-CertAlert { }
+		$run = @{ ConfigPath = $config; DataPath = $workDir }
+
+		It 'is quiet and returns 0 on a good day' {
+			Invoke-RenewalRun @run -Now $tuesday | Should Be 0
+			Assert-MockCalled Send-CertAlert -Times 0 -Exactly -Scope It
+		}
+		It 'passes -AuditOnly with -NoDeploy only' {
+			Invoke-RenewalRun @run -Now $tuesday | Out-Null
+			Assert-MockCalled Invoke-ChildScript -Times 0 -Exactly -Scope It -ParameterFilter { $Arguments -contains '-AuditOnly' }
+			Invoke-RenewalRun @run -Now $tuesday -NoDeploy | Out-Null
+			Assert-MockCalled Invoke-ChildScript -Times 1 -Exactly -Scope It -ParameterFilter { $Script -like '*DeploySSLCert.ps1' -and $Arguments -contains '-AuditOnly' }
+		}
+		It 'still deploys when the request failed, and sends one email' {
+			$script:requestExit = 1
+			Invoke-RenewalRun @run -Now $tuesday | Should Be 1
+			$script:requestExit = 0
+			Assert-MockCalled Invoke-ChildScript -Times 1 -Exactly -Scope It -ParameterFilter { $Script -like '*DeploySSLCert.ps1' }
+			Assert-MockCalled Send-CertAlert -Times 1 -Exactly -Scope It
+		}
+		It 'ends with an error when the email fails' {
+			Mock Send-CertAlert { throw 'no route to Graph' }
+			Invoke-RenewalRun @run -Now $monday | Should Be 1
+			(Get-ChildItem (Join-Path $workDir 'logs') -Filter 'CertRenewal_*.log' | Get-Content -Raw) -join '' | Should Match 'email failed'
+		}
+	}
+
+	Describe 'Get-DeploymentCertificate' {
+		$pw = New-TestPassword
+		New-TestPfx -Path $pfx -Password $pw | Out-Null
+		Save-TestPassword -Path $pwFile -Password $pw
+		It 'reads the dates of each enabled LocalPfx deployment' {
+			$c = @(Get-DeploymentCertificate -ConfigPath $config)
+			$c.Count | Should Be 1
+			$c[0].Name | Should Be 'demo'
+			[Math]::Round(($c[0].NotAfter - $c[0].NotBefore).TotalDays) | Should Be 70
+			$c[0].Problem | Should Be ''
+		}
+		It 'reports a file it cannot read' {
+			$bad = Save-TestConfig 'bad.json' @(@{ Name = 'demo'; Source = 'LocalPfx'; LocalPfx = "$pfx.none"; PasswordFile = $pwFile; Servers = @('localhost') })
+			@(Get-DeploymentCertificate -ConfigPath $bad)[0].Problem | Should Not Be ''
+		}
+		It 'reports a config it cannot read' { @(Get-DeploymentCertificate -ConfigPath (Join-Path $workDir 'none.json'))[0].Problem | Should Match 'none.json' }
+	}
+
+	Describe 'Alert email' {
+		$secret = 'test-secret-value'
+		Mock Read-Host { 'test-id' }
+		Mock Read-Host { ConvertTo-SecureString $secret -AsPlainText -Force } -ParameterFilter { $AsSecureString }
+		Mock Invoke-RestMethod { [pscustomobject]@{ access_token = 'test-access' } } -ParameterFilter { $Uri -like 'https://login.microsoftonline.com/*' }
+		Mock Invoke-RestMethod { } -ParameterFilter { $Uri -like 'https://graph.microsoft.com/*' }
+
+		It 'fails clearly before -SetupAlert' { { Send-CertAlert -Subject 's' -Body 'b' -DataPath $workDir } | Should Throw '-SetupAlert' }
+		It 'saves the secret encrypted' {
+			Save-AlertSecret -DataPath $workDir
+			Get-Content (Join-Path $workDir 'alert.secret.xml') -Raw | Should Not Match $secret
+		}
+		It 'sends from AlertFrom to AlertTo' {
+			Send-CertAlert -Subject 'Certificates OK' -Body 'line 1' -DataPath $workDir
+			Assert-MockCalled Invoke-RestMethod -Times 1 -Exactly -Scope It -ParameterFilter { $Uri -eq 'https://login.microsoftonline.com/test-id/oauth2/v2.0/token' -and $Body.client_id -eq 'test-id' -and $Body.client_secret -eq $secret }
+			Assert-MockCalled Invoke-RestMethod -Times 1 -Exactly -Scope It -ParameterFilter {
+				if ($Uri -ne 'https://graph.microsoft.com/v1.0/users/alerts@demo.test/sendMail') { return $false }
+				$m = ([Text.Encoding]::UTF8.GetString($Body) | ConvertFrom-Json).message
+				$m.subject -eq 'Certificates OK' -and $m.toRecipients[0].emailAddress.address -eq 'admin@demo.test' -and $m.body.content -eq 'line 1' -and $Headers.Authorization -eq 'Bearer test-access'
+			}
+		}
+	}
+
+	Describe 'Settings from the config' {
+		$entry = @{ Name = 'demo'; Source = 'LocalPfx'; LocalPfx = $pfx; PasswordFile = $pwFile; Servers = @('localhost') }
+		$custom = Save-TestConfig 'custom.json' @($entry) @{ DataPath = 'D:\Certs'; AlertFrom = 'from@demo.test'; AlertTo = @('a@demo.test', 'b@demo.test') }
+		$relative = Save-TestConfig 'relative.json' @($entry) @{ DataPath = 'certdata' }
+		# Loads a script in its own function scope and returns the settings it ends up with.
+		function Get-Setting {
+			param([string]$Script, [hashtable]$With)
+			$f = Join-Path (Split-Path -Parent $scriptPath) $Script
+			. $f @With
+			[pscustomobject]@{ DataPath = $DataPath; From = $ALERT_FROM; To = @($ALERT_TO) -join ',' }
+		}
+		foreach ($s in 'Invoke-CertRenewal.ps1', 'Request-LetsEncryptCert.ps1') {
+			It "$s takes DataPath from the config" { (Get-Setting $s @{ ConfigPath = $custom }).DataPath | Should Be 'D:\Certs' }
+			It "$s lets -DataPath win" { (Get-Setting $s @{ ConfigPath = $custom; DataPath = 'E:\Mine' }).DataPath | Should Be 'E:\Mine' }
+			It "$s uses the default folder when the config has none" { (Get-Setting $s @{ ConfigPath = $config }).DataPath | Should Be 'C:\ProgramData\CertDeploy' }
+			It "$s reads a relative folder from the script folder" { (Get-Setting $s @{ ConfigPath = $relative }).DataPath | Should Be (Join-Path (Split-Path -Parent $scriptPath) 'certdata') }
+		}
+		It 'takes the addresses from the config' {
+			$x = Get-Setting 'Invoke-CertRenewal.ps1' @{ ConfigPath = $custom }
+			$x.From | Should Be 'from@demo.test'
+			$x.To | Should Be 'a@demo.test,b@demo.test'
+		}
+		It 'fails clearly when the config has no addresses' {
+			$x = Get-Setting 'Invoke-CertRenewal.ps1' @{ ConfigPath = (Save-TestConfig 'plain.json' @($entry)) }
+			"$($x.From)$($x.To)" | Should Be ''
+			$ALERT_FROM = ''
+			{ Send-CertAlert -Subject 's' -Body 'b' -DataPath $workDir } | Should Throw 'Set AlertFrom and AlertTo'
+		}
+		It 'sends to every address' {
+			Mock Import-Clixml { @{ TenantId = 't'; Client = (New-Object pscredential 'c', (New-TestPassword)) } }
+			Mock Invoke-RestMethod { [pscustomobject]@{ access_token = 'x' } }
+			$ALERT_TO = @('a@demo.test', 'b@demo.test')
+			Send-CertAlert -Subject 's' -Body 'b' -DataPath $workDir
+			Assert-MockCalled Invoke-RestMethod -Times 1 -Exactly -Scope It -ParameterFilter {
+				if ($Uri -notlike 'https://graph.microsoft.com/*') { return $false }
+				$r = @(([Text.Encoding]::UTF8.GetString($Body) | ConvertFrom-Json).message.toRecipients)
+				$r.Count -eq 2 -and $r[0].emailAddress.address -eq 'a@demo.test' -and $r[1].emailAddress.address -eq 'b@demo.test'
+			}
+		}
+	}
+
+	Describe 'Invoke-ChildScript' {
+		It 'returns the exit code of the script' {
+			$child = Join-Path $workDir 'child test.ps1'
+			Set-Content $child 'param([string]$A) if ($A -eq "x y") { exit 3 } else { exit 4 }'
+			Invoke-ChildScript -Script $child -Arguments @('-A', 'x y') | Should Be 3
+		}
+	}
+}
+finally {
+	Remove-Item -Path $workDir -Recurse -Force
+}

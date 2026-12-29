@@ -1,0 +1,9 @@
+*.pfx
+*.pfx.bak
+*.xml
+*.xml.bak_*
+*.log
+*.config.json
+*.config.json.*
+ComplianceReport_*
+desktop.ini
