@@ -25,6 +25,7 @@ Daily task on one computer
 |---|---|
 | [USAGE.md](USAGE.md) | Setup, daily use, changes, errors and undo |
 | [MOVING-FROM-CERTKIT.md](MOVING-FROM-CERTKIT.md) | Replacing CertKit, one certificate at a time |
+| [Wiki](https://github.com/C-A-Smith/LE-SSL-Pusher/wiki) | Every parameter and setting, renewal timing, troubleshooting, lessons learned |
 | [CHANGELOG.md](CHANGELOG.md) | What changed in each version |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Reporting a problem or sending a change |
 
