@@ -187,10 +187,28 @@ function Send-CertAlert {
 }
 
 function Invoke-ChildScript {
-	# Runs a script in its own powershell.exe and returns its exit code.
-	param([Parameter(Mandatory)][string]$Script, [string[]]$Arguments = @())
-	& "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $Script @Arguments 2>&1 | Out-Null
-	$LASTEXITCODE
+	# Runs a script in its own powershell.exe and returns its exit code. OutputPath gets all its output.
+	param([Parameter(Mandatory)][string]$Script, [string[]]$Arguments = @(), [string]$OutputPath)
+	$output = & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $Script @Arguments 2>&1 | ForEach-Object { "$_" }
+	$exit = $LASTEXITCODE
+	if ($OutputPath) { Set-Content -Path $OutputPath -Value @($output) -Encoding UTF8 }
+	$exit
+}
+
+function Get-RunDetail {
+	# Lines for the email: problems and warnings from the log. When a script failed without logging
+	# why, the end of its output instead. Removes the output file.
+	param([Parameter(Mandatory)][string]$Script, [Parameter(Mandatory)][int]$ExitCode, [Parameter(Mandatory)][string]$LogFile, [Parameter(Mandatory)][string]$OutputPath)
+	$lines = @(if (Test-Path -Path $LogFile) {
+			Get-Content -Path $LogFile | Where-Object { $_ -match '\[Error\]|Mismatch|Unreachable|does not send the intermediate|replaced another certificate' } | Select-Object -First 15
+		})
+	if (Test-Path -Path $OutputPath) {
+		if ($ExitCode -ne 0 -and $lines.Count -eq 0) {
+			$lines = @("$Script stopped. The end of its output:") + @(Get-Content -Path $OutputPath | Where-Object { $_.Trim() } | Select-Object -Last 10)
+		}
+		Remove-Item -Path $OutputPath -Force
+	}
+	$lines
 }
 
 function Invoke-RenewalRun {
@@ -210,14 +228,16 @@ function Invoke-RenewalRun {
 	$deployLog = Join-Path -Path $logFolder -ChildPath "CertDeploy_$stamp.log"
 
 	$requestExit = Invoke-ChildScript -Script (Join-Path -Path $PSScriptRoot -ChildPath 'Request-LetsEncryptCert.ps1') `
-		-Arguments @('-ConfigPath', $ConfigPath, '-DataPath', $DataPath, '-LogPath', $requestLog)
+		-Arguments @('-ConfigPath', $ConfigPath, '-DataPath', $DataPath, '-LogPath', $requestLog) -OutputPath "$requestLog.out"
 	$deployArguments = @('-ConfigPath', $ConfigPath, '-LogPath', $deployLog, '-ReportDirectory', $logFolder)
 	if ($NoDeploy) { $deployArguments += '-AuditOnly' }
-	$deployExit = Invoke-ChildScript -Script (Join-Path -Path $PSScriptRoot -ChildPath 'DeploySSLCert.ps1') -Arguments $deployArguments
+	$deployExit = Invoke-ChildScript -Script (Join-Path -Path $PSScriptRoot -ChildPath 'DeploySSLCert.ps1') -Arguments $deployArguments -OutputPath "$deployLog.out"
 
-	$detail = @(foreach ($file in $requestLog, $deployLog) {
-			if (Test-Path -Path $file) { Get-Content -Path $file | Where-Object { $_ -match '\[Error\]|Mismatch|Unreachable' } | Select-Object -First 15 }
-		}) + "Logs: $logFolder on $env:COMPUTERNAME"
+	$detail = @(
+		Get-RunDetail -Script 'Request-LetsEncryptCert.ps1' -ExitCode $requestExit -LogFile $requestLog -OutputPath "$requestLog.out"
+		Get-RunDetail -Script 'DeploySSLCert.ps1' -ExitCode $deployExit -LogFile $deployLog -OutputPath "$deployLog.out"
+		"Logs: $logFolder on $env:COMPUTERNAME"
+	)
 	$summary = Get-RunSummary -RequestExit $requestExit -DeployExit $deployExit -Certificates @(Get-DeploymentCertificate -ConfigPath $ConfigPath) -Now $Now -Detail $detail
 	Write-CertDeployLog -Level Info -Message "$($summary.Subject)`r`n$($summary.Body)" -LogFilePath $runLog
 

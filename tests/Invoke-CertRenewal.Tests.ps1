@@ -82,6 +82,29 @@ try {
 			Assert-MockCalled Invoke-ChildScript -Times 1 -Exactly -Scope It -ParameterFilter { $Script -like '*DeploySSLCert.ps1' }
 			Assert-MockCalled Send-CertAlert -Times 1 -Exactly -Scope It
 		}
+		It 'puts the last output in the email when a script stops without a log' {
+			$script:mail = ''
+			Mock Send-CertAlert { $script:mail = $Body }
+			Mock Invoke-ChildScript { Set-Content -Path $OutputPath -Value 'first line', '', 'the real reason'; 1 } -ParameterFilter { $Script -like '*DeploySSLCert.ps1' }
+			Invoke-RenewalRun @run -Now $tuesday | Should Be 1
+			Mock Invoke-ChildScript { 0 } -ParameterFilter { $Script -like '*DeploySSLCert.ps1' }
+			$script:mail | Should Match 'DeploySSLCert.ps1 stopped'
+			$script:mail | Should Match 'the real reason'
+			@(Get-ChildItem (Join-Path $workDir 'logs') -Filter '*.out').Count | Should Be 0
+		}
+		It 'puts warnings about the certificate chain and replaced certificates in the email' {
+			$script:mail = ''
+			Mock Send-CertAlert { $script:mail = $Body }
+			Mock Invoke-ChildScript {
+				Set-Content -Path $Arguments[[array]::IndexOf($Arguments, '-LogPath') + 1] -Value '[Warning] srv does not send the intermediate certificate', '[Warning] replaced another certificate, OLD1', '[Info] nothing to see'
+				0
+			} -ParameterFilter { $Script -like '*DeploySSLCert.ps1' }
+			Invoke-RenewalRun @run -Now $monday | Should Be 0
+			Mock Invoke-ChildScript { 0 } -ParameterFilter { $Script -like '*DeploySSLCert.ps1' }
+			$script:mail | Should Match 'does not send the intermediate'
+			$script:mail | Should Match 'replaced another certificate'
+			$script:mail | Should Not Match 'nothing to see'
+		}
 		It 'ends with an error when the email fails' {
 			Mock Send-CertAlert { throw 'no route to Graph' }
 			Invoke-RenewalRun @run -Now $monday | Should Be 1
@@ -176,6 +199,14 @@ try {
 			$child = Join-Path $workDir 'child test.ps1'
 			Set-Content $child 'param([string]$A) if ($A -eq "x y") { exit 3 } else { exit 4 }'
 			Invoke-ChildScript -Script $child -Arguments @('-A', 'x y') | Should Be 3
+		}
+		It 'keeps the output, errors included' {
+			$child = Join-Path $workDir 'broken.ps1'
+			$out = Join-Path $workDir 'broken.out'
+			Set-Content $child 'Write-Output "started"; throw "the real reason"'
+			Invoke-ChildScript -Script $child -OutputPath $out | Should Be 1
+			Get-Content $out -Raw | Should Match 'started'
+			Get-Content $out -Raw | Should Match 'the real reason'
 		}
 	}
 }

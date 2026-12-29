@@ -14,14 +14,24 @@ The examples use `C:\Scripts` for the scripts and `wcd-wildcard` for the certifi
 ### 1. Copy the scripts
 
 1. Download the files (on GitHub: Code, then Download ZIP) and put them in `C:\Scripts`. Keep the three `.ps1` files together, directly in that folder.
-2. Windows may block files from a downloaded zip. Unblock them:
+2. Limit the folder to SYSTEM, Administrators and the account that runs the task. Change `DOMAIN\account` first. **Do not skip this:** on a Windows PC, a new folder on `C:\` lets every signed-in user change its files, and these scripts run as an admin on your servers.
+
+   ```powershell
+   New-Item -ItemType Directory -Path C:\Scripts -Force | Out-Null
+   icacls C:\Scripts /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' 'DOMAIN\account:(OI)(CI)F'
+   icacls 'C:\Scripts\*' /reset /T
+   ```
+
+   Run the last line again whenever you copy new files in.
+
+3. Windows may block files from a downloaded zip. Unblock them:
 
    ```powershell
    cd C:\Scripts
    Get-ChildItem -Recurse | Unblock-File
    ```
 
-3. Install the Let's Encrypt module:
+4. Install the Let's Encrypt module:
 
    ```powershell
    Install-Module Posh-ACME -RequiredVersion 4.37.0 -Scope AllUsers
@@ -97,7 +107,7 @@ If the servers now use a certificate with a different name, write down their cur
 Expected: exit code 0. Then check:
 
 - Each site from a PC.
-- One site from a phone off your network. The scripts do not install the intermediate certificate, and a phone shows if it is missing.
+- One site from a phone off your network. PCs often have the intermediate certificate already, so a phone is the better test.
 - One Remote Desktop session.
 - One sign-in to each application.
 
@@ -188,6 +198,16 @@ A failed renewal is tried again every night. You also get an email when under 25
 
 `-Force` works on one named certificate at a time. Let's Encrypt allows 5 certificates a week for the same names, so do not repeat step 2.
 
+### Use a PFX you already have
+
+You can install and check a certificate that did not come from Let's Encrypt. Save its password once, as the account that will run the scripts:
+
+```powershell
+Get-Credential -UserName pfx -Message 'Password of the PFX' | Export-Clixml 'C:\ProgramData\CertDeploy\mycert.password.xml'
+```
+
+Keep the PFX and this file in a folder only that account and administrators can open. In the config, add an entry with `"Source": "LocalPfx"`, the two paths in `LocalPfx` and `PasswordFile`, and your `Servers`. Leave out `LetsEncrypt`. Then `.\DeploySSLCert.ps1 -AuditOnly` shows which servers present it, and changes nothing.
+
 ## Part 3: Change something
 
 | Change | Do this |
@@ -211,6 +231,9 @@ Read the `[Error]` lines in the email first. The full logs are in the `logs` fol
 | Unable to read ... Run -Setup as this account | It ran as another account or on another computer. If the account was right, run `-Setup` again. |
 | Server does not present its certificate | Run `.\DeploySSLCert.ps1 -Deployment <name>` and read the log. |
 | Should have been renewed by now | Renewals have failed for days. Fix this first. |
+| The server does not send the intermediate certificate | Install the certificate again: `.\DeploySSLCert.ps1 -Deployment <name> -Force`. This is a warning, so the run still counts as good. |
+| This replaced another certificate | A port had an unrelated certificate. The message has its thumbprint and name. Set `UpdateIisPorts` to `false` if that port should keep its own, then set the old one back with `netsh`. |
+| ... stopped. The end of its output | The script failed before it could log why. Read the lines below it. |
 | -Force needs one deployment | Add `-Deployment <name>`. |
 | No Monday email | Open the task's history. Usually the account's password changed or the email secret expired. |
 

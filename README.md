@@ -45,16 +45,17 @@ You can use `DeploySSLCert.ps1` alone. It takes a certificate from a PFX file yo
 
 On each server listed for the certificate:
 
-- Imports the certificate into the computer's Personal store.
+- Imports the certificate into the computer's Personal store, and the intermediate certificates that come with it into the Intermediate store.
 - Updates every HTTP.SYS binding (IIS, SSRS and others) that holds an older copy of the same certificate.
 - Points `0.0.0.0:<port>` at it for every IIS https site. Set `UpdateIisPorts` to `false` to skip this.
 - Points Remote Desktop at it, and restarts Remote Desktop Gateway if it is installed. Set `UpdateRdp` to `false` to skip this.
+
+The log shows which certificate each port had before. If it was an unrelated one, that is a warning, and it is in the email.
 
 If a binding check fails during the install, the script puts the old bindings back.
 
 It does **not**:
 
-- Install the intermediate certificate. Check the site from a phone off your network after the first install.
 - Update a thumbprint stored in an application's own settings, such as a `web.config`. If your app server names its certificate that way, change it yourself.
 
 ## Requirements
@@ -101,7 +102,7 @@ Each entry in `Deployments`:
 | `Name` | Your name for it, used with `-Deployment`. |
 | `Enabled` | `false` skips it. |
 | `Source` | `LocalPfx` for a PFX file (Let's Encrypt uses this). `CertKit` is the default. |
-| `LocalPfx`, `PasswordFile` | Full paths of the PFX and its saved password. `-Setup` makes the password file. |
+| `LocalPfx`, `PasswordFile` | Full paths of the PFX and its saved password. `-Setup` makes the password file. For your own PFX, see `USAGE.md`, Part 2. |
 | `LetsEncrypt` | `Names` on the certificate, and `DnsAlias`, the CNAME target. |
 | `Servers` | Servers that get the certificate. |
 | `Ports` | Ports to check. Without it, ports come from Active Directory, or 443 and 3389. |
@@ -123,6 +124,7 @@ It sends as one Microsoft 365 mailbox through an Entra app that can use no other
 
 ## Security
 
+- Limit the script folder to administrators and the task account (`USAGE.md`, Part 1, step 1). Anyone who can change these scripts can run code as an admin on your servers.
 - Secrets are encrypted with Windows DPAPI for one account on one computer.
 - Posh-ACME keeps private keys in the `DataPath` folder. `-Setup` limits that folder to SYSTEM, Administrators and the account that ran it. Leave it that way.
 - The account that runs this is a local admin on every server in the list. Treat it that way.
@@ -139,6 +141,8 @@ Invoke-Pester .\tests
 ## Tested so far
 
 Used for real on a small group of servers: Let's Encrypt requests through Cloudflare (one name and a wildcard), installs on IIS, SSRS and Remote Desktop, the email, the daily task, and an early renewal with `-Force` that the daily task then installed.
+
+New in 1.3 and not yet used in a real install: adding the intermediate certificate and logging the replaced certificate. The tests run that code with pretend ports. The check for a missing intermediate was tried on real servers.
 
 Not yet seen for real: a renewal that came due by itself. It is covered by the tests only. Moving to another task account has not been tried.
 

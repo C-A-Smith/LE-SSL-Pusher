@@ -385,6 +385,8 @@ class ComplianceCheckResult {
 	[Nullable[datetime]] $CertificateExpiry
 	[int] $DaysUntilExpiry
 	[string] $Message
+	# Issuer of the certificate when the server does not send it along, otherwise empty.
+	[string] $MissingIntermediate
 	[datetime] $CheckedAt
 }
 
@@ -863,6 +865,74 @@ function Get-LocalPfxCertificate {
 	}
 }
 
+function Get-PfxIntermediate {
+	<#
+    .SYNOPSIS
+        Returns the intermediate certificates in a PFX as Base64 text, without any private key.
+        The server certificate and self-signed roots are left out.
+    #>
+	[CmdletBinding()]
+	[OutputType([string[]])]
+	param(
+		[Parameter(Mandatory)][string]$Path,
+		[Parameter(Mandatory)][System.Security.SecureString]$Password
+	)
+
+	$all = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2Collection
+	$plain = (New-Object System.Management.Automation.PSCredential('pfx', $Password)).GetNetworkCredential().Password
+	try {
+		$all.Import((Resolve-Path -LiteralPath $Path).ProviderPath, $plain, [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::DefaultKeySet)
+		foreach ($c in $all) {
+			if (-not $c.HasPrivateKey -and $c.Subject -ne $c.Issuer) { [Convert]::ToBase64String($c.RawData) }
+		}
+	}
+	finally {
+		$plain = $null
+		foreach ($c in $all) { $c.Reset() }
+	}
+}
+
+function Get-MissingIntermediate {
+	<#
+    .SYNOPSIS
+        Returns the issuer's name when a server does not send the certificate of its issuer, or ''
+        when it does or does not need to (self-signed, or issued by a root this computer trusts).
+        Phones and other systems that do not fetch it themselves then refuse the site.
+    #>
+	[CmdletBinding()]
+	[OutputType([string])]
+	param(
+		[Parameter(Mandatory)][System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate,
+		[AllowEmptyCollection()][object[]]$Sent = @()
+	)
+
+	if ($Certificate.Subject -eq $Certificate.Issuer) { return '' }
+	if (@($Sent | Where-Object { $_.Subject -eq $Certificate.Issuer }).Count) { return '' }
+	$roots = Get-ChildItem -Path Cert:\LocalMachine\Root, Cert:\CurrentUser\Root -ErrorAction SilentlyContinue
+	if (@($roots | Where-Object { $_.Subject -eq $Certificate.Issuer }).Count) { return '' }
+	$Certificate.Issuer
+}
+
+function Get-BindingLogEntry {
+	<#
+    .SYNOPSIS
+        Level and Message for a binding that was changed, with the certificate it had before.
+        Returns nothing when the binding was not changed.
+    #>
+	[CmdletBinding()]
+	[OutputType([PSCustomObject])]
+	param(
+		[Parameter(Mandatory, Position = 0)][object]$Binding,
+		[Parameter(Mandatory, Position = 1)][string]$Kind
+	)
+
+	if (-not $Binding.Changed) { return }
+	$old = "$($Binding.PreviousThumbprint) ($(if ($Binding.PreviousName) { $Binding.PreviousName } else { 'not in the certificate store' }))"
+	if (-not $Binding.PreviousThumbprint) { [PSCustomObject]@{ Level = 'Info'; Message = "$Kind $($Binding.Port) created. It had no certificate." } }
+	elseif ($Binding.PreviousIsOurs) { [PSCustomObject]@{ Level = 'Info'; Message = "$Kind $($Binding.Port) updated. It had $old." } }
+	else { [PSCustomObject]@{ Level = 'Warning'; Message = "$Kind $($Binding.Port) updated. This replaced another certificate, $old." } }
+}
+
 function Get-CertKitSecret {
 	<#
     .SYNOPSIS
@@ -1136,6 +1206,10 @@ function Install-CertificateOnServer {
 
 		$remoteStagingDir = "C:\Windows\Temp\CertDeploy_$shortName"
 
+		$intermediates = @()
+		try { $intermediates = @(Get-PfxIntermediate -Path $CertPath -Password $CertPassword) }
+		catch { Write-CertDeployLog -Level Warning -Message "Could not read the intermediate certificates in the PFX: $_" -ComputerName $ComputerName -LogFilePath $LogFilePath }
+
 		Invoke-Command -Session $session -ArgumentList $remoteStagingDir -ScriptBlock {
 			param($StagingDir)
 			if (-not (Test-Path -Path $StagingDir)) { New-Item -ItemType Directory -Path $StagingDir -Force | Out-Null }
@@ -1174,9 +1248,9 @@ function Install-CertificateOnServer {
 
 		# --- Remote work: import cert, validate BEFORE touching any binding, then bind with rollback tracking ---
 		$remoteResult = Invoke-Command -Session $session -ArgumentList `
-			$remoteCertPath, $CertPassword, @($AdDiscoveredPorts), $remoteStagingDir, $ExpectedThumbprint, $HttpSysAppId, $UpdateRdp, $UpdateIisPorts `
+			$remoteCertPath, $CertPassword, @($AdDiscoveredPorts), $remoteStagingDir, $ExpectedThumbprint, $HttpSysAppId, $UpdateRdp, $UpdateIisPorts, $intermediates `
 			-ScriptBlock {
-			param($PfxPath, $SecurePfxPass, $DiscoveredPorts, $StagingDir, $ExpectedThumbprint, $httpSysAppId, $UpdateRdp, $UpdateIisPorts)
+			param($PfxPath, $SecurePfxPass, $DiscoveredPorts, $StagingDir, $ExpectedThumbprint, $httpSysAppId, $UpdateRdp, $UpdateIisPorts, $Intermediates)
 
 			# Parses every HTTP.SYS SSL binding (ipport and hostnameport/SNI) into objects.
 			function Get-HttpSysBinding {
@@ -1229,6 +1303,14 @@ function Install-CertificateOnServer {
 				return ($old.Subject -eq $NewCert.Subject) -or ($old.GetNameInfo($dnsType, $false) -eq $NewCert.GetNameInfo($dnsType, $false))
 			}
 
+			# Subject of a certificate on this server, or $null when it is not in a store.
+			function Get-StoredName {
+				param([string]$Thumbprint)
+				if (-not $Thumbprint) { return $null }
+				(Get-ChildItem -Path Cert:\LocalMachine\My, Cert:\LocalMachine\WebHosting -ErrorAction SilentlyContinue |
+				Where-Object { $_.Thumbprint -eq $Thumbprint } | Select-Object -First 1).Subject
+			}
+
 			function Get-EndpointPort {
 				param([string]$Endpoint)
 				if ($Endpoint -match ':(\d+)$') { return [int]$Matches[1] }
@@ -1245,6 +1327,8 @@ function Install-CertificateOnServer {
 			$changedBindings = New-Object System.Collections.Generic.List[PSCustomObject]  # for rollback: Kind, Endpoint, PreviousThumbprint, AppId, StoreName
 			$rdpChanged = $false
 			$rdpPreviousHash = $null
+			$intermediatesAdded = @()
+			$intermediateProblem = $null
 			$tsSettings = $null
 
 			try {
@@ -1284,6 +1368,22 @@ function Install-CertificateOnServer {
 					throw "Certificate failed post-import store validation - aborting before any binding changes."
 				}
 
+				# --- Intermediates from the PFX, so the server can send the full chain. A problem here
+				# does not stop the install: the check afterwards warns when the server does not send it. ---
+				$caStore = $null
+				try {
+					$caStore = New-Object System.Security.Cryptography.X509Certificates.X509Store("CA", "LocalMachine")
+					$caStore.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+					foreach ($raw in @($Intermediates | Where-Object { $_ })) {
+						$ca = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(, [Convert]::FromBase64String($raw))
+						if (@($caStore.Certificates | Where-Object { $_.Thumbprint -eq $ca.Thumbprint }).Count) { continue }
+						$caStore.Add($ca)
+						$intermediatesAdded += $ca.Subject
+					}
+				}
+				catch { $intermediateProblem = "$_" }
+				finally { if ($caStore) { $caStore.Close() } }
+
 				# --- Now safe to update bindings; track previous state for rollback ---
 				try {
 					# --- Work out which HTTP.SYS bindings to point at the new certificate ---
@@ -1296,7 +1396,7 @@ function Install-CertificateOnServer {
 					foreach ($b in $existingBindings) {
 						if ($b.Kind -eq 'ccs') { continue }
 						if ($b.Thumbprint -eq $ExpectedThumbprint -or (Test-IsPriorVersion -Thumbprint $b.Thumbprint -NewCert $cert)) {
-							$targets.Add([PSCustomObject]@{ Kind = $b.Kind; Endpoint = $b.Endpoint; Current = $b.Thumbprint; AppId = $b.AppId; StoreName = $b.StoreName; Exists = $true })
+							$targets.Add([PSCustomObject]@{ Kind = $b.Kind; Endpoint = $b.Endpoint; Current = $b.Thumbprint; Ours = $true; AppId = $b.AppId; StoreName = $b.StoreName; Exists = $true })
 						}
 					}
 
@@ -1312,6 +1412,7 @@ function Install-CertificateOnServer {
 										Kind      = 'ipport'
 										Endpoint  = $endpoint
 										Current   = if ($existing) { $existing.Thumbprint } else { $null }
+										Ours      = $false
 										AppId     = if ($existing -and $existing.AppId) { $existing.AppId } else { $httpSysAppId }
 										StoreName = 'MY'
 										Exists    = [bool]$existing
@@ -1335,7 +1436,10 @@ function Install-CertificateOnServer {
 
 						$newBinding = (Get-HttpSysBinding | Where-Object { $_.Kind -eq $t.Kind -and $_.Endpoint -eq $t.Endpoint } | Select-Object -First 1).Thumbprint
 						$verified = ($newBinding -eq $ExpectedThumbprint)
-						$bindingValidation += [PSCustomObject]@{ Port = "$($t.Kind)=$($t.Endpoint)"; Verified = $verified; Changed = $true; ActualThumbprint = $newBinding }
+						$bindingValidation += [PSCustomObject]@{
+							Port = "$($t.Kind)=$($t.Endpoint)"; Verified = $verified; Changed = $true; ActualThumbprint = $newBinding
+							PreviousThumbprint = $t.Current; PreviousName = (Get-StoredName $t.Current); PreviousIsOurs = $t.Ours
+						}
 
 						if (-not $verified) {
 							throw "Binding verification failed on $($t.Kind)=$($t.Endpoint) after netsh add (got: $newBinding)."
@@ -1364,7 +1468,13 @@ function Install-CertificateOnServer {
 						$rdpPort = (Get-ItemProperty "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp").PortNumber
 						$localPorts.Add([int]$rdpPort)
 						$verified = ($tsSettings.SSLCertificateSHA1Hash.ToUpper() -eq $ExpectedThumbprint)
-						$rdpValidation = [PSCustomObject]@{ Port = $rdpPort; Verified = $verified; ActualThumbprint = $tsSettings.SSLCertificateSHA1Hash; Changed = $rdpChanged }
+						# Remote Desktop's own self-signed certificate is not in the Personal store and is no loss.
+						$rdpPreviousName = Get-StoredName $rdpPreviousHash
+						$rdpValidation = [PSCustomObject]@{
+							Port = $rdpPort; Verified = $verified; ActualThumbprint = $tsSettings.SSLCertificateSHA1Hash; Changed = $rdpChanged
+							PreviousThumbprint = $rdpPreviousHash; PreviousName = $rdpPreviousName
+							PreviousIsOurs = (-not $rdpPreviousName) -or (Test-IsPriorVersion -Thumbprint $rdpPreviousHash -NewCert $cert)
+						}
 
 						if (-not $verified) {
 							throw "RDP binding verification failed after WMI update (got: $($tsSettings.SSLCertificateSHA1Hash))."
@@ -1410,6 +1520,8 @@ function Install-CertificateOnServer {
 					CertificateHasPrivateKey = if ($installedCert) { $installedCert.HasPrivateKey } else { $false }
 					HttpBindings             = $bindingValidation
 					RdpBinding               = $rdpValidation
+					IntermediatesAdded       = $intermediatesAdded
+					IntermediateProblem      = $intermediateProblem
 					RolledBack               = $false
 					Error                    = $null
 				}
@@ -1452,9 +1564,20 @@ function Install-CertificateOnServer {
 			if (-not $binding.Verified) {
 				Write-CertDeployLog -Level Warning -Message "HTTP.SYS binding $($binding.Port) is using $($binding.ActualThumbprint)" -ComputerName $ComputerName -LogFilePath $LogFilePath
 			}
-			elseif ($binding.Changed) {
-				Write-CertDeployLog -Level Info -Message "HTTP.SYS binding $($binding.Port) updated." -ComputerName $ComputerName -LogFilePath $LogFilePath
+			else {
+				$entry = Get-BindingLogEntry $binding 'HTTP.SYS binding'
+				if ($entry) { Write-CertDeployLog -Level $entry.Level -Message $entry.Message -ComputerName $ComputerName -LogFilePath $LogFilePath }
 			}
+		}
+		if ($remoteResult.RdpBinding -and $remoteResult.RdpBinding.Verified) {
+			$entry = Get-BindingLogEntry $remoteResult.RdpBinding 'Remote Desktop port'
+			if ($entry) { Write-CertDeployLog -Level $entry.Level -Message $entry.Message -ComputerName $ComputerName -LogFilePath $LogFilePath }
+		}
+		foreach ($name in $remoteResult.IntermediatesAdded) {
+			Write-CertDeployLog -Level Info -Message "Intermediate certificate installed: $name" -ComputerName $ComputerName -LogFilePath $LogFilePath
+		}
+		if ($remoteResult.IntermediateProblem) {
+			Write-CertDeployLog -Level Warning -Message "Installing the intermediate certificate failed: $($remoteResult.IntermediateProblem)" -ComputerName $ComputerName -LogFilePath $LogFilePath
 		}
 		if ($remoteResult.RdpBinding -and -not $remoteResult.RdpBinding.Verified) {
 			Write-CertDeployLog -Level Warning -Message "RDP binding verification failed (expected $ExpectedThumbprint, got $($remoteResult.RdpBinding.ActualThumbprint))" -ComputerName $ComputerName -LogFilePath $LogFilePath
@@ -1665,8 +1788,14 @@ function Test-CertificateCompliance {
 			try {
 				$tcpClient.Connect($ComputerName, $Port)
 				# NOTE: callback accepts any certificate - thumbprint is compared explicitly below;
-				# this is not a substitute for full chain trust validation.
-				$sslStream = New-Object System.Net.Security.SslStream($tcpClient.GetStream(), $false, { param($validationSender, $validationCert, $validationChain, $validationErrors) $true })
+				# this is not a substitute for full chain trust validation. ExtraStore holds what the
+				# server sent, which shows whether the intermediate certificate came along.
+				$received = New-Object System.Collections.Generic.List[object]
+				$sslStream = New-Object System.Net.Security.SslStream($tcpClient.GetStream(), $false, {
+						param($validationSender, $validationCert, $validationChain, $validationErrors)
+						if ($validationChain) { foreach ($c in $validationChain.ChainPolicy.ExtraStore) { $received.Add([PSCustomObject]@{ Subject = $c.Subject }) } }
+						$true
+					})
 				$sslStream.AuthenticateAsClient($ComputerName)
 
 				if (-not $sslStream.RemoteCertificate) {
@@ -1677,6 +1806,7 @@ function Test-CertificateCompliance {
 				[PSCustomObject]@{
 					Thumbprint = $remoteCert.GetCertHashString().ToUpper()
 					NotAfter   = $remoteCert.NotAfter
+					Missing    = Get-MissingIntermediate -Certificate $remoteCert -Sent $received.ToArray()
 				}
 			}
 			finally {
@@ -1696,6 +1826,8 @@ function Test-CertificateCompliance {
 		else {
 			"Bound certificate ($($record.ActualThumbprint)) does not match expected ($($record.ExpectedThumbprint))."
 		}
+		$record.MissingIntermediate = $certInfo.Missing
+		if ($record.MissingIntermediate) { $record.Message += " The server does not send the intermediate certificate ($($record.MissingIntermediate)), so phones may refuse it." }
 	}
 	catch {
 		$record.Compliant = $false
@@ -1745,7 +1877,7 @@ function Invoke-ComplianceAudit {
 			$checkResult = Test-CertificateCompliance -ComputerName $computerName -Port $port -ExpectedThumbprint $ExpectedThumbprint `
 				-Protocol $protocol -Deployment $Deployment -MaxAttempts $MaxAttempts -RetryDelaySeconds $RetryDelaySeconds -LogFilePath $LogFilePath
 
-			$logLevel = if ($checkResult.Compliant) { "Info" } else { "Warning" }
+			$logLevel = if ($checkResult.Compliant -and -not $checkResult.MissingIntermediate) { "Info" } else { "Warning" }
 			Write-CertDeployLog -Level $logLevel -Message "[$Deployment] Compliance check on port $port [$protocol]: $($checkResult.Status) - $($checkResult.Message)" -ComputerName $computerName -LogFilePath $LogFilePath
 
 			$checkResult

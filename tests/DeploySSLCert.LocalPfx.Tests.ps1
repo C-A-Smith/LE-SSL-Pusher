@@ -160,6 +160,155 @@ try {
 		}
 	}
 
+	Describe 'Intermediate certificates' {
+		$chain = New-TestChain
+		$chainPfx = Join-Path $workDir 'chain.pfx'
+		[IO.File]::WriteAllBytes($chainPfx, $chain.Pfx)
+
+		It 'finds only the intermediate in a PFX' {
+			$found = @(Get-PfxIntermediate -Path $chainPfx -Password $chain.Password)
+			$found.Count | Should Be 1
+			(New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(, [Convert]::FromBase64String($found[0]))).Thumbprint | Should Be $chain.Intermediate.Thumbprint
+		}
+		It 'finds none in a PFX without a chain' { @(Get-PfxIntermediate -Path $pfx -Password $pw).Count | Should Be 0 }
+		It 'names the issuer a server does not send' { Get-MissingIntermediate -Certificate $chain.Leaf -Sent @($chain.Leaf) | Should Be $chain.Intermediate.Subject }
+		It 'is quiet when the server sends it' { Get-MissingIntermediate -Certificate $chain.Leaf -Sent @($chain.Leaf, $chain.Intermediate) | Should Be '' }
+		It 'is quiet for a self-signed certificate' { Get-MissingIntermediate -Certificate $chain.Root -Sent @($chain.Root) | Should Be '' }
+		# Checks a small TLS server on this computer that uses the given PFX.
+		function Test-OneServer {
+			param([string]$PfxPath, [string]$LogFile)
+			$listener = New-Object System.Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
+			$listener.Start()
+			$server = [powershell]::Create().AddScript({
+					param($Listener, $PfxPath, $Password)
+					$c = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($PfxPath, $Password)
+					$client = $Listener.AcceptTcpClient()
+					$tls = New-Object System.Net.Security.SslStream($client.GetStream(), $false)
+					try { $tls.AuthenticateAsServer($c, $false, [System.Security.Authentication.SslProtocols]::Tls12, $false); $tls.ReadByte() } catch { "$_" } finally { $tls.Close(); $client.Close(); $c.Reset() }
+				}).AddArgument($listener).AddArgument($PfxPath).AddArgument($chain.Password)
+			$running = $server.BeginInvoke()
+			try { @(Invoke-ComplianceAudit -ServerList 'localhost' -Ports $listener.LocalEndpoint.Port -ExpectedThumbprint $chain.Leaf.Thumbprint -Deployment 'demo' -MaxAttempts 1 -LogFilePath $LogFile)[0] }
+			finally { $listener.Stop(); $running.AsyncWaitHandle.WaitOne(5000) | Out-Null; $server.Dispose() }
+		}
+		It 'warns when a server leaves it out, which still counts as compliant' {
+			$leafPfx = Join-Path $workDir 'leaf.pfx'
+			[IO.File]::WriteAllBytes($leafPfx, $chain.LeafPfx)
+			$l = Join-Path $workDir 'leaf.log'
+			$r = Test-OneServer -PfxPath $leafPfx -LogFile $l
+			$r.Compliant | Should Be $true
+			$r.MissingIntermediate | Should Be $chain.Intermediate.Subject
+			Get-Content $l -Raw | Should Match '\[Warning\].*does not send the intermediate certificate'
+		}
+		# Last in this block: in Pester 3 a mock stays until the end of the Describe.
+		It 'is quiet when a trusted root issued it directly' {
+			Mock Get-ChildItem { $chain.Intermediate } -ParameterFilter { "$Path" -match 'Root' }
+			Get-MissingIntermediate -Certificate $chain.Leaf -Sent @($chain.Leaf) | Should Be ''
+		}
+	}
+
+	Describe 'Get-BindingLogEntry' {
+		$b = @{ Port = 'ipport=0.0.0.0:443'; Verified = $true; Changed = $true; ActualThumbprint = 'NEW'; PreviousThumbprint = 'OLD1'; PreviousName = 'CN=a.test'; PreviousIsOurs = $true }
+		It 'names the older copy it replaced' {
+			$e = Get-BindingLogEntry ([pscustomobject]$b) 'HTTP.SYS binding'
+			$e.Level | Should Be 'Info'
+			$e.Message | Should Match 'OLD1 \(CN=a\.test\)'
+		}
+		It 'warns when it replaced another certificate' {
+			$x = $b.Clone(); $x.PreviousIsOurs = $false
+			$e = Get-BindingLogEntry ([pscustomobject]$x) 'HTTP.SYS binding'
+			$e.Level | Should Be 'Warning'
+			$e.Message | Should Match 'replaced another certificate, OLD1 \(CN=a\.test\)'
+		}
+		It 'says when there was none' {
+			$x = $b.Clone(); $x.PreviousThumbprint = $null; $x.PreviousName = $null; $x.PreviousIsOurs = $false
+			$e = Get-BindingLogEntry ([pscustomobject]$x) 'HTTP.SYS binding'
+			$e.Level | Should Be 'Info'
+			$e.Message | Should Match 'created'
+		}
+		It 'says nothing when nothing changed' {
+			$x = $b.Clone(); $x.Changed = $false
+			Get-BindingLogEntry ([pscustomobject]$x) 'HTTP.SYS binding' | Should BeNullOrEmpty
+		}
+	}
+
+	Describe 'Work done on a server' {
+		# Runs the script block that Install-CertificateOnServer sends to a server, here, with the current
+		# user's stores and pretend netsh and appcmd. No binding of this computer is read or changed.
+		$tree = (Get-Command Install-CertificateOnServer).ScriptBlock.Ast
+		$block = @($tree.FindAll({ param($a) $a -is [System.Management.Automation.Language.ScriptBlockExpressionAst] -and $a.Extent.Text -match 'function Get-HttpSysBinding' }, $true) | Sort-Object { $_.Extent.Text.Length })[0]
+		$text = $block.ScriptBlock.Extent.Text -replace 'LocalMachine', 'CurrentUser' -replace '::MachineKeySet', '::UserKeySet'
+		$work = [scriptblock]::Create($text.Substring(1, $text.Length - 2))
+
+		$fakeWin = Join-Path $workDir 'win'
+		New-Item -ItemType Directory -Path (Join-Path $fakeWin 'system32\inetsrv') -Force | Out-Null
+		Add-Type -OutputType ConsoleApplication -OutputAssembly (Join-Path $fakeWin 'system32\inetsrv\appcmd.exe') -TypeDefinition 'class P { static void Main() { System.Console.WriteLine("https/*:443:,http/*:80:,https/*:9443:"); } }'
+
+		$script:bound = @{}
+		$script:failAdd = ''
+		function netsh {
+			$global:LASTEXITCODE = 0
+			$ep = ($args | Where-Object { $_ -match '^(ipport|hostnameport)=' }) -replace '^\w+=', ''
+			switch ($args[1]) {
+				'show' { foreach ($k in $script:bound.Keys) { "    IP:port                      : $k"; "    Certificate Hash             : $($script:bound[$k])"; '    Application ID               : {4dc3e181-e14b-4a21-b022-59fc669b0914}'; '    Certificate Store Name       : MY' } }
+				'delete' { $script:bound.Remove($ep) }
+				'add' {
+					$h = ($args | Where-Object { $_ -match '^certhash=' }) -replace '^certhash=', ''
+					if ($ep -eq $script:failAdd -and $h -eq $chain.Leaf.Thumbprint) { $global:LASTEXITCODE = 1 } else { $script:bound[$ep] = $h.ToLower() }
+				}
+			}
+		}
+		function Invoke-Work {
+			$stage = Join-Path $workDir 'stage'
+			New-Item -ItemType Directory -Path $stage -Force | Out-Null
+			$p = Join-Path $stage 'new_cert.pfx'
+			[IO.File]::WriteAllBytes($p, $chain.Pfx)
+			$realWin = $env:windir
+			$env:windir = $fakeWin
+			try { & $work $p $chain.Password @() $stage $chain.Leaf.Thumbprint '{4dc3e181-e14b-4a21-b022-59fc669b0914}' $false $true @(Get-PfxIntermediate -Path $p -Password $chain.Password) 3>$null }
+			finally { $env:windir = $realWin }
+		}
+
+		$chain = New-TestChain -Name 'work'
+		$older = New-SelfSignedCertificate -Subject 'CN=work.test' -CertStoreLocation Cert:\CurrentUser\My
+		$other = New-SelfSignedCertificate -Subject 'CN=other.test' -CertStoreLocation Cert:\CurrentUser\My
+		try {
+			It 'installs the intermediate and reports what each binding had' {
+				$script:bound = @{ '0.0.0.0:443' = $older.Thumbprint; '0.0.0.0:9443' = $other.Thumbprint; '0.0.0.0:8172' = $other.Thumbprint }
+				$r = Invoke-Work
+				$r.Error | Should BeNullOrEmpty
+				@(Get-ChildItem Cert:\CurrentUser\CA | Where-Object Thumbprint -eq $chain.Intermediate.Thumbprint).Count | Should Be 1
+				@(Get-ChildItem Cert:\CurrentUser\CA, Cert:\CurrentUser\Root | Where-Object Thumbprint -eq $chain.Root.Thumbprint).Count | Should Be 0
+				@($r.IntermediatesAdded).Count | Should Be 1
+				$own = $r.HttpBindings | Where-Object Port -eq 'ipport=0.0.0.0:443'
+				$own.PreviousThumbprint | Should Be $older.Thumbprint
+				$own.PreviousIsOurs | Should Be $true
+				$foreign = $r.HttpBindings | Where-Object Port -eq 'ipport=0.0.0.0:9443'
+				$foreign.PreviousThumbprint | Should Be $other.Thumbprint
+				$foreign.PreviousName | Should Be 'CN=other.test'
+				$foreign.PreviousIsOurs | Should Be $false
+				$script:bound['0.0.0.0:443'] | Should Be $chain.Leaf.Thumbprint
+				$script:bound['0.0.0.0:8172'] | Should Be $other.Thumbprint
+			}
+			It 'adds nothing the second time' {
+				$r = Invoke-Work
+				$r.Error | Should BeNullOrEmpty
+				@($r.IntermediatesAdded).Count | Should Be 0
+				@($r.HttpBindings | Where-Object Changed).Count | Should Be 0
+			}
+			It 'still puts the old bindings back when one fails' {
+				$script:bound = @{ '0.0.0.0:443' = $older.Thumbprint; '0.0.0.0:9443' = $other.Thumbprint }
+				$script:failAdd = '0.0.0.0:9443'
+				$r = Invoke-Work
+				$r.RolledBack | Should Be $true
+				$script:bound['0.0.0.0:443'] | Should Be $older.Thumbprint
+				$script:bound['0.0.0.0:9443'] | Should Be $other.Thumbprint
+			}
+		}
+		finally {
+			Remove-TestCertificate $chain.Leaf.Thumbprint, $chain.Intermediate.Thumbprint, $older.Thumbprint, $other.Thumbprint
+		}
+	}
+
 	Describe 'Script run with LocalPfx' {
 		$cfg = Save-TestConfig 'run.json' @($localEntry)
 		$mixed = Save-TestConfig 'mixed.json' @($certKitEntry, $localEntry)
