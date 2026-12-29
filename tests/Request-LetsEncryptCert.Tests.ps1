@@ -272,6 +272,32 @@ try {
 		}
 	}
 
+	Describe 'Initialize-DataFolder' {
+		It 'stops when another account owns the folder' {
+			$p = Join-Path $workDir 'foreign'
+			New-Item -ItemType Directory -Path $p | Out-Null
+			$before = (Get-Acl $p).Sddl
+			Mock Get-FolderOwner { 'S-1-5-21-1-2-3-1001' }
+			{ Initialize-DataFolder -Path $p } | Should Throw 'S-1-5-21-1-2-3-1001'
+			(Get-Acl $p).Sddl | Should Be $before
+		}
+		foreach ($sid in 'S-1-5-18', 'S-1-5-32-544', [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {
+			It "accepts a folder owned by $(if ($sid -like 'S-1-5-21*') { 'this account' } else { $sid })" {
+				$p = Join-Path $workDir "own$($sid.Length)"
+				New-Item -ItemType Directory -Path $p | Out-Null
+				Mock Get-FolderOwner { $sid }
+				Initialize-DataFolder -Path $p
+				(Get-Acl $p).AreAccessRulesProtected | Should Be $true
+			}
+		}
+	}
+
+	Describe 'Get-FolderOwner' {
+		It 'returns the SID of the owner' {
+			Get-FolderOwner -Path $workDir | Should Be (Get-Acl $workDir).GetOwner([Security.Principal.SecurityIdentifier]).Value
+		}
+	}
+
 	Describe 'Request script run' {
 		function Invoke-Child {
 			param([string[]]$Arguments)

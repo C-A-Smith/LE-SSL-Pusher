@@ -245,26 +245,31 @@ try {
 
 		$script:bound = @{}
 		$script:failAdd = ''
+		$script:failUndo = $false
+		$script:labels = $english = 'IP:port', 'Certificate Hash', 'Application ID', 'Certificate Store Name'
 		function netsh {
 			$global:LASTEXITCODE = 0
 			$ep = ($args | Where-Object { $_ -match '^(ipport|hostnameport)=' }) -replace '^\w+=', ''
 			switch ($args[1]) {
-				'show' { foreach ($k in $script:bound.Keys) { "    IP:port                      : $k"; "    Certificate Hash             : $($script:bound[$k])"; '    Application ID               : {4dc3e181-e14b-4a21-b022-59fc669b0914}'; '    Certificate Store Name       : MY' } }
+				'show' { foreach ($k in @($script:bound.Keys)) { $l = $script:labels; "    $($l[0])                      : $k"; "    $($l[1])             : $($script:bound[$k])"; "    $($l[2])               : {4dc3e181-e14b-4a21-b022-59fc669b0914}"; "    $($l[3])       : MY" } }
 				'delete' { $script:bound.Remove($ep) }
 				'add' {
 					$h = ($args | Where-Object { $_ -match '^certhash=' }) -replace '^certhash=', ''
-					if ($ep -eq $script:failAdd -and $h -eq $chain.Leaf.Thumbprint) { $global:LASTEXITCODE = 1 } else { $script:bound[$ep] = $h.ToLower() }
+					$isNew = $h -eq $chain.Leaf.Thumbprint
+					if ($script:bound.ContainsKey($ep) -or ($isNew -and $ep -eq $script:failAdd) -or (-not $isNew -and $script:failUndo)) { $global:LASTEXITCODE = 1 }
+					else { $script:bound[$ep] = $h.ToLower() }
 				}
 			}
 		}
 		function Invoke-Work {
+			param([bool]$Rdp = $false)
 			$stage = Join-Path $workDir 'stage'
 			New-Item -ItemType Directory -Path $stage -Force | Out-Null
 			$p = Join-Path $stage 'new_cert.pfx'
 			[IO.File]::WriteAllBytes($p, $chain.Pfx)
 			$realWin = $env:windir
 			$env:windir = $fakeWin
-			try { & $work $p $chain.Password @() $stage $chain.Leaf.Thumbprint '{4dc3e181-e14b-4a21-b022-59fc669b0914}' $false $true @(Get-PfxIntermediate -Path $p -Password $chain.Password) 3>$null }
+			try { & $work $p $chain.Password @() $stage $chain.Leaf.Thumbprint '{4dc3e181-e14b-4a21-b022-59fc669b0914}' $Rdp $true @(Get-PfxIntermediate -Path $p -Password $chain.Password) 3>$null }
 			finally { $env:windir = $realWin }
 		}
 
@@ -302,10 +307,97 @@ try {
 				$r.RolledBack | Should Be $true
 				$script:bound['0.0.0.0:443'] | Should Be $older.Thumbprint
 				$script:bound['0.0.0.0:9443'] | Should Be $other.Thumbprint
+				$r.Error | Should Match 'was rolled back'
+			}
+			It 'names every binding it could not put back' {
+				$script:bound = @{ '0.0.0.0:443' = $older.Thumbprint; '0.0.0.0:9443' = $other.Thumbprint }
+				$script:failAdd = '0.0.0.0:9443'
+				$script:failUndo = $true
+				$r = Invoke-Work
+				$script:failUndo = $false
+				$r.RolledBack | Should Be $false
+				$r.Error | Should Match 'NOT put back'
+				$r.Error | Should Not Match 'was rolled back'
+				$r.Error | Should Match "ipport=0\.0\.0\.0:443 \(had $($older.Thumbprint), now none\)"
+				$r.Error | Should Match "ipport=0\.0\.0\.0:9443 \(had $($other.Thumbprint), now none\)"
+			}
+			It 'says when Remote Desktop could not be put back' {
+				$script:failAdd = ''
+				$script:bound = @{ '0.0.0.0:443' = $older.Thumbprint; '0.0.0.0:9443' = $other.Thumbprint }
+				$script:rdp = $older.Thumbprint
+				$script:puts = 0
+				function Get-Service { }
+				function Get-WmiObject {
+					$o = [pscustomobject]@{ SSLCertificateSHA1Hash = $script:rdp }
+					# The first change is stored wrong, so the check fails. The undo fails too.
+					$o | Add-Member -MemberType ScriptMethod -Name Put -Value { $script:puts++; if ($script:puts -gt 1) { throw 'no access' }; $script:rdp = 'F' * 40 } -PassThru
+				}
+				$r = Invoke-Work -Rdp $true
+				$r.RolledBack | Should Be $false
+				$r.Error | Should Match "Remote Desktop \(had $($older.Thumbprint), now F{40}\)"
+				$r.Error | Should Not Match 'ipport=0'
+				$script:bound['0.0.0.0:443'] | Should Be $older.Thumbprint
+			}
+			foreach ($german in @('IP:Port', 'Zertifikathash', 'Anwendungs-ID', 'Zertifikatspeichername'), @('IP-Adresse:Port', 'Zertifikathash', 'Anwendungs-ID', 'Zertifikatspeichername')) {
+				It "changes nothing when netsh answers in another language ($($german[0]))" {
+					$script:failAdd = ''
+					$script:bound = @{ '0.0.0.0:443' = $older.Thumbprint; '0.0.0.0:9443' = $other.Thumbprint }
+					$script:labels = $german
+					$r = Invoke-Work
+					$script:labels = $english
+					$r.Error | Should Match 'English'
+					$script:bound.Count | Should Be 2
+					$script:bound['0.0.0.0:443'] | Should Be $older.Thumbprint
+					$script:bound['0.0.0.0:9443'] | Should Be $other.Thumbprint
+				}
 			}
 		}
 		finally {
 			Remove-TestCertificate $chain.Leaf.Thumbprint, $chain.Intermediate.Thumbprint, $older.Thumbprint, $other.Thumbprint
+		}
+	}
+
+	Describe 'What the log says about a failed install' {
+		# Pretend remoting: the second call to the server returns $script:answer. Nothing is copied.
+		function Install-Pretend {
+			param([bool]$RolledBack, [string]$ErrorText, [string]$LogFile)
+			function New-PSSession { 'session' }
+			function Remove-PSSession { }
+			function Copy-Item { }
+			function Test-Path { $true }
+			function Remove-Item { }
+			function Invoke-Command { param($Session, $ArgumentList, $ScriptBlock) if (@($ArgumentList).Count -gt 1) { [pscustomobject]@{ RolledBack = $RolledBack; Error = $ErrorText } } }
+			Install-CertificateOnServer -ComputerName 'srv.demo.test' -CertPath $pfx -CertPassword $pw -ExpectedThumbprint $thumb -HttpSysAppId '{4dc3e181-e14b-4a21-b022-59fc669b0914}' -LogFilePath $LogFile -MaxAttempts 1 -Confirm:$false
+		}
+		It 'does not say rolled back when the undo failed' {
+			$l = Join-Path $workDir 'undo.log'
+			$r = Install-Pretend -RolledBack $false -ErrorText 'these were NOT put back' -LogFile $l
+			$r.Success | Should Be $false
+			$r.RolledBack | Should Be $false
+			Get-Content $l -Raw | Should Match '\[Error\].*NOT put back'
+			Get-Content $l -Raw | Should Not Match 'rolled back'
+		}
+		It 'says rolled back when it was' {
+			$l = Join-Path $workDir 'undone.log'
+			$r = Install-Pretend -RolledBack $true -ErrorText 'Deployment failed and was rolled back: x' -LogFile $l
+			$r.Success | Should Be $false
+			$r.RolledBack | Should Be $true
+			Get-Content $l -Raw | Should Match '\[Error\].*was rolled back'
+		}
+	}
+
+	Describe 'CheckNames' {
+		function Get-Name { param($Value) $e = $localEntry.Clone(); $e.CheckNames = $Value; Get-CertDeployConfig -Path (Save-TestConfig 'names.json' @($e)) }
+		It 'is read from the config' { (Get-Name @('app.demo.test', 'web.demo.test:8443')).CheckNames -join ',' | Should Be 'app.demo.test,web.demo.test:8443' }
+		It 'is empty without the setting' { @((Get-CertDeployConfig -Path (Save-TestConfig 'nonames.json' @($localEntry))).CheckNames).Count | Should Be 0 }
+		foreach ($bad in 'https://app.demo.test', 'app.demo.test:0', 'app.demo.test:70000', 'two words') {
+			It "refuses '$bad'" { { Get-Name @($bad) } | Should Throw 'CheckNames' }
+		}
+		It 'checks each name on its port, 443 without one' {
+			Mock Test-CertificateCompliance { [ComplianceCheckResult]@{ ComputerName = $ComputerName; Port = $Port; Protocol = $Protocol; Compliant = $true; Status = 'Compliant' } }
+			$r = @(Invoke-ComplianceAudit -ServerList 'srv' -Ports 3389 -CheckNames 'app.demo.test', 'web.demo.test:8443' -ExpectedThumbprint $thumb -LogFilePath $log)
+			$r = @($r | ForEach-Object { $_ })
+			($r | ForEach-Object { "$($_.ComputerName):$($_.Port)/$($_.Protocol)" }) -join ' ' | Should Be 'srv:3389/RDP app.demo.test:443/HTTPS web.demo.test:8443/HTTPS'
 		}
 	}
 
@@ -334,6 +426,35 @@ try {
 			$r.Exit | Should Be 1
 			($r.Output -replace '\s+', ' ') | Should Match 'PFX password file'
 			$r.Output | Should Not Match 'Compliance check on port'
+		}
+		It 'says what to do about a server that does not answer' {
+			$r = Invoke-Child @('-MaxRetries', '1', '-ConfigPath', $cfg, '-SecretsPath', $badSecrets)
+			$r.Exit | Should Be 2
+			($r.Output -replace '\s+', ' ') | Should Match 'Not repaired by this run: localhost:1 \(Unreachable\).*-Deployment new -Force'
+		}
+		It 'reports a wrong certificate on a CheckNames entry and does not install there' {
+			$otherPfx = Join-Path $workDir 'site.pfx'
+			New-TestPfx -Path $otherPfx -Password $pw -Subject 'CN=site.test' | Out-Null
+			$listener = New-Object System.Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
+			$listener.Start()
+			$server = [powershell]::Create().AddScript({
+					param($Listener, $PfxPath, $Password)
+					$c = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($PfxPath, $Password)
+					$client = $Listener.AcceptTcpClient()
+					$tls = New-Object System.Net.Security.SslStream($client.GetStream(), $false)
+					try { $tls.AuthenticateAsServer($c, $false, [System.Security.Authentication.SslProtocols]::Tls12, $false); $tls.ReadByte() } catch { "$_" } finally { $tls.Close(); $client.Close(); $c.Reset() }
+				}).AddArgument($listener).AddArgument($otherPfx).AddArgument($pw)
+			$running = $server.BeginInvoke()
+			try {
+				$name = "127.0.0.1:$($listener.LocalEndpoint.Port)"
+				$e = $localEntry.Clone(); $e.CheckNames = @($name)
+				$r = Invoke-Child @('-MaxRetries', '1', '-ConfigPath', (Save-TestConfig 'site.json' @($e)), '-SecretsPath', $badSecrets)
+			}
+			finally { $listener.Stop(); $running.AsyncWaitHandle.WaitOne(5000) | Out-Null; $server.Dispose() }
+			$r.Exit | Should Be 2
+			$text = $r.Output -replace '\s+', ' '
+			$text | Should Match "Not repaired by this run:.*$([regex]::Escape($name)) \(Mismatch\)"
+			$text | Should Not Match 'Starting deployment'
 		}
 		It '-TestDeployment checks the PFX without CertKit keys' {
 			$r = Invoke-Child @('-TestDeployment', '-ConfigPath', $cfg, '-SecretsPath', $badSecrets)

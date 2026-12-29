@@ -74,6 +74,9 @@
                              CertKit's naming, e.g. x.pfx -> x.pfxpassword.txt).
         LocalPfx           - local copy of the PFX (default: the PFX file name, next to the script).
         Ports              - ports to audit, e.g. [443] (default: AD SPN discovery, else 443,3389).
+        CheckNames         - more host names to check, e.g. ["app.domain.tld", "app.domain.tld:8443"]
+                             (port 443 when none is given). For a site that has its own binding.
+                             Only checked, never installed to.
         UpdateRdp          - bind this cert to RDP on its servers (default true). Set false for a
                              secondary certificate on a server whose RDP uses another cert.
         UpdateIisPorts     - bind this cert to 0.0.0.0:<port> for every IIS https site (default
@@ -1327,6 +1330,7 @@ function Install-CertificateOnServer {
 			$changedBindings = New-Object System.Collections.Generic.List[PSCustomObject]  # for rollback: Kind, Endpoint, PreviousThumbprint, AppId, StoreName
 			$rdpChanged = $false
 			$rdpPreviousHash = $null
+			$notRestored = @()
 			$intermediatesAdded = @()
 			$intermediateProblem = $null
 			$tsSettings = $null
@@ -1391,6 +1395,13 @@ function Install-CertificateOnServer {
 					#    that currently holds an older copy of this certificate.
 					# 2. The 0.0.0.0:<port> binding for every IIS https site port (created if missing).
 					$existingBindings = Get-HttpSysBinding
+					# netsh has no language-independent output. If it lists more certificates than were
+					# read above, stop now: a change could then not be put back.
+					$listed = @(netsh http show sslcert 2>$null | Where-Object { $_ -match ':\s*[0-9a-f]{40}\s*$' }).Count
+					$read = @($existingBindings | Where-Object { $_.Thumbprint -match '^[0-9A-F]{40}$' }).Count
+					if ($read -lt $listed) {
+						throw "netsh lists $listed certificate bindings and only $read could be read, so nothing was changed. This script needs a server with English Windows."
+					}
 					$targets = New-Object System.Collections.Generic.List[PSCustomObject]
 
 					foreach ($b in $existingBindings) {
@@ -1510,6 +1521,21 @@ function Install-CertificateOnServer {
 							Write-Warning "RDP rollback failed: $_"
 						}
 					}
+
+					# --- Read everything again: a rollback can fail too, and then a port has no certificate ---
+					$after = Get-HttpSysBinding
+					foreach ($changed in $changedBindings) {
+						$now = "$(($after | Where-Object { $_.Kind -eq $changed.Kind -and $_.Endpoint -eq $changed.Endpoint } | Select-Object -First 1).Thumbprint)".Trim()
+						$before = "$($changed.PreviousThumbprint)".Trim()
+						if ($now -ne $before) { $notRestored += "$($changed.Kind)=$($changed.Endpoint) (had $(if ($before) { $before } else { 'none' }), now $(if ($now) { $now } else { 'none' }))" }
+					}
+					if ($rdpChanged -and $rdpPreviousHash) {
+						$now = "$((Get-WmiObject -Namespace "root\cimv2\TerminalServices" -Class "Win32_TSGeneralSetting" -Filter "TerminalName='RDP-Tcp'" -ErrorAction SilentlyContinue).SSLCertificateSHA1Hash)".Trim()
+						if ($now -ne $rdpPreviousHash) { $notRestored += "Remote Desktop (had $rdpPreviousHash, now $(if ($now) { $now } else { 'unknown' }))" }
+					}
+					if ($notRestored.Count) {
+						throw [System.Exception]::new("Deployment failed and these were NOT put back, fix them by hand: $($notRestored -join '; '). Cause: $_", $_.Exception)
+					}
 					throw [System.Exception]::new("Deployment failed and was rolled back: $_", $_.Exception)
 				}
 
@@ -1534,7 +1560,7 @@ function Install-CertificateOnServer {
 					CertificateHasPrivateKey = $false
 					HttpBindings             = @()
 					RdpBinding               = $null
-					RolledBack               = $true
+					RolledBack               = ($notRestored.Count -eq 0)
 					Error                    = "$_"
 				}
 			}
@@ -1550,9 +1576,9 @@ function Install-CertificateOnServer {
 
 		if (-not $remoteResult) { throw "No result returned from remote deployment." }
 
-		if ($remoteResult.RolledBack) {
-			$result.RolledBack = $true
-			throw "Remote deployment failed and bindings were rolled back: $($remoteResult.Error)"
+		if ($remoteResult.Error) {
+			$result.RolledBack = $remoteResult.RolledBack
+			throw "$($remoteResult.Error)"
 		}
 
 		$result.Success = $true
@@ -1860,6 +1886,8 @@ function Invoke-ComplianceAudit {
 		[string]$Deployment,
 		[int[]]$Ports = @(),
 		[int[]]$DefaultPorts = @(443, 3389),
+		# More host names to check, each with an optional :port (default 443).
+		[string[]]$CheckNames = @(),
 		[int]$MaxAttempts = 3,
 		[int]$RetryDelaySeconds = 2,
 		[Parameter(Mandatory)][string]$LogFilePath
@@ -1867,10 +1895,22 @@ function Invoke-ComplianceAudit {
 
 	Write-CertDeployLog -Level Info -Message "[$Deployment] Starting compliance audit across $($ServerList.Count) server(s)..." -LogFilePath $LogFilePath
 
-	$records = foreach ($computerName in $ServerList) {
-		$serverPorts = if ($Ports.Count -gt 0) { $Ports } else {
-			Get-CertDeploymentPort -ComputerName $computerName -ServiceAccounts $ServiceAccounts -DefaultPorts $DefaultPorts -LogFilePath $LogFilePath
+	$plans = @(
+		foreach ($computerName in $ServerList) {
+			$serverPorts = if ($Ports.Count -gt 0) { $Ports } else {
+				Get-CertDeploymentPort -ComputerName $computerName -ServiceAccounts $ServiceAccounts -DefaultPorts $DefaultPorts -LogFilePath $LogFilePath
+			}
+			[PSCustomObject]@{ ComputerName = $computerName; Ports = $serverPorts }
 		}
+		foreach ($entry in $CheckNames) {
+			$hostName, $hostPort = $entry -split ':'
+			[PSCustomObject]@{ ComputerName = $hostName; Ports = @($(if ($hostPort) { [int]$hostPort } else { 443 })) }
+		}
+	)
+
+	$records = foreach ($plan in $plans) {
+		$computerName = $plan.ComputerName
+		$serverPorts = $plan.Ports
 
 		foreach ($port in $serverPorts) {
 			$protocol = if ($port -eq 3389) { 'RDP' } else { 'HTTPS' }
@@ -2259,6 +2299,13 @@ function Get-CertDeployConfig {
 			if (-not ("$p" -match '^\d+$' -and [int]$p -ge 1 -and [int]$p -le 65535)) { $problems.Add("Deployment $label has an invalid port '$p'.") }
 		}
 
+		$checkNames = @(Get-ConfigValue $entry 'CheckNames' @())
+		foreach ($n in $checkNames) {
+			if ("$n" -notmatch '^[a-z0-9_-]+(\.[a-z0-9_-]+)*(:(?<port>\d{1,5}))?$' -or ($Matches['port'] -and ([int]$Matches['port'] -lt 1 -or [int]$Matches['port'] -gt 65535))) {
+				$problems.Add("Deployment $label has an invalid entry '$n' in CheckNames (use a host name, or host name:port).")
+			}
+		}
+
 		$storageKey = Get-ConfigValue $entry 'StorageKey' ''
 		$auditOnly = [bool](Get-ConfigValue $entry 'AuditOnly' $false)
 		if ($storageKey -and -not $auditOnly -and $storageKey -notmatch '\.pfx$') {
@@ -2295,6 +2342,7 @@ function Get-CertDeployConfig {
 			LetsEncrypt        = Get-ConfigValue $entry 'LetsEncrypt' $null
 			Servers            = [string[]]$servers
 			Ports              = [int[]]@($ports | Where-Object { "$_" -match '^\d+$' })
+			CheckNames         = [string[]]$checkNames
 			UpdateRdp          = [bool](Get-ConfigValue $entry 'UpdateRdp' $true)
 			UpdateIisPorts     = [bool](Get-ConfigValue $entry 'UpdateIisPorts' $true)
 			ServiceAccounts    = [string[]]@(Get-ConfigValue $entry 'ServiceAccounts' @())
@@ -3159,10 +3207,10 @@ if ($MyInvocation.InvocationName -ne '.') {
 			# are left alone, so the script acts as a backup rather than redeploying everywhere. ---
 			$checkReason = if ($certResult.Changed) { "New certificate downloaded" } else { "No certificate change detected" }
 			Write-CertDeployLog -Level Info -Message "[$($dep.Name)] $checkReason - checking which servers still need it..." -LogFilePath $LogPath
-			$preAudit = Invoke-ComplianceAudit -ServerList $dep.Servers -ServiceAccounts $dep.ServiceAccounts -Ports $dep.Ports -Deployment $dep.Name `
+			$preAudit = Invoke-ComplianceAudit -ServerList $dep.Servers -ServiceAccounts $dep.ServiceAccounts -Ports $dep.Ports -CheckNames $dep.CheckNames -Deployment $dep.Name `
 				-ExpectedThumbprint $certResult.Thumbprint -MaxAttempts $MaxRetries -RetryDelaySeconds $RetryDelaySeconds -LogFilePath $LogPath
 
-			$deployTargets = @($preAudit | Where-Object { $_.Status -eq 'Mismatch' } | Select-Object -ExpandProperty ComputerName -Unique)
+			$deployTargets = @($preAudit | Where-Object { $_.Status -eq 'Mismatch' -and $dep.Servers -contains $_.ComputerName } | Select-Object -ExpandProperty ComputerName -Unique)
 			$alreadyDone = @($dep.Servers | Where-Object {
 					$server = $_
 					$serverChecks = @($preAudit | Where-Object ComputerName -eq $server)
@@ -3216,10 +3264,17 @@ if ($MyInvocation.InvocationName -ne '.') {
 			# Reuse the pre-deployment audit when nothing was deployed; re-audit only to verify a deployment.
 			if ($null -ne $preAudit -and $deployTargets.Count -eq 0) { $records = $preAudit }
 			else {
-				$records = Invoke-ComplianceAudit -ServerList $dep.Servers -ServiceAccounts $dep.ServiceAccounts -Ports $dep.Ports -Deployment $dep.Name `
+				$records = Invoke-ComplianceAudit -ServerList $dep.Servers -ServiceAccounts $dep.ServiceAccounts -Ports $dep.Ports -CheckNames $dep.CheckNames -Deployment $dep.Name `
 					-ExpectedThumbprint $certResult.Thumbprint -MaxAttempts $MaxRetries -RetryDelaySeconds $RetryDelaySeconds -LogFilePath $LogPath
 			}
 			foreach ($r in $records) { $allRecords.Add($r) }
+
+			# A server that does not answer, or a wrong certificate on a CheckNames entry, is reported
+			# and not repaired. Say so, with the next step.
+			$left = @($records | Where-Object { $null -ne $preAudit -and -not $_.Compliant -and $deployTargets -notcontains $_.ComputerName })
+			if ($left.Count) {
+				Write-CertDeployLog -Level Warning -Message "[$($dep.Name)] Not repaired by this run: $(($left | ForEach-Object { "$($_.ComputerName):$($_.Port) ($($_.Status))" }) -join ', '). Check that the server and the site are running. To install again on every server: .\DeploySSLCert.ps1 -Deployment $($dep.Name) -Force" -LogFilePath $LogPath
+			}
 		}
 		catch {
 			Write-CertDeployLog -Level Error -Message "[$($dep.Name)] Compliance audit failed: $_" -LogFilePath $LogPath

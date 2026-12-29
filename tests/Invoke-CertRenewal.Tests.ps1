@@ -92,6 +92,26 @@ try {
 			$script:mail | Should Match 'the real reason'
 			@(Get-ChildItem (Join-Path $workDir 'logs') -Filter '*.out').Count | Should Be 0
 		}
+		It 'adds the last output when a script stops after it logged a mismatch' {
+			$l = Join-Path $workDir 'mid.log'; $o = Join-Path $workDir 'mid.out'
+			Set-Content $l '[Warning] port 443 Mismatch'; Set-Content $o 'the real reason'
+			$d = (Get-RunDetail -Script 'X.ps1' -ExitCode 1 -LogFile $l -OutputPath $o) -join '|'
+			$d | Should Match 'Mismatch'
+			$d | Should Match 'X.ps1 stopped.*the real reason'
+		}
+		foreach ($end in 'Run complete - exit code 2.', 'Request run complete: 1 certificate(s), 1 failed.') {
+			It "leaves the output out when the log ends with '$end'" {
+				$l = Join-Path $workDir 'end.log'; $o = Join-Path $workDir 'end.out'
+				Set-Content $l '[Warning] port 443 Mismatch', "[Info] $end"; Set-Content $o 'long output'
+				(Get-RunDetail -Script 'X.ps1' -ExitCode 2 -LogFile $l -OutputPath $o) -join '|' | Should Be '[Warning] port 443 Mismatch'
+			}
+		}
+		It 'keeps warnings about installing the intermediate and about what was not repaired' {
+			$l = Join-Path $workDir 'warn.log'
+			$want = '[Warning] Installing the intermediate certificate failed: denied', '[Warning] Could not read the intermediate certificates in the PFX: x', '[Warning] Not repaired by this run: a:443'
+			Set-Content $l ($want + '[Info] Intermediate certificate installed: CN=x')
+			(Get-RunDetail -Script 'X.ps1' -ExitCode 0 -LogFile $l -OutputPath (Join-Path $workDir 'no.out')) -join '|' | Should Be ($want -join '|')
+		}
 		It 'puts warnings about the certificate chain and replaced certificates in the email' {
 			$script:mail = ''
 			Mock Send-CertAlert { $script:mail = $Body }

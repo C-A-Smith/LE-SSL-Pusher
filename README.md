@@ -52,7 +52,7 @@ On each server listed for the certificate:
 
 The log shows which certificate each port had before. If it was an unrelated one, that is a warning, and it is in the email.
 
-If a binding check fails during the install, the script puts the old bindings back.
+If a binding check fails during the install, the script puts the old bindings back. If that fails too, the log and the email name each port to fix by hand.
 
 It does **not**:
 
@@ -61,8 +61,9 @@ It does **not**:
 ## Requirements
 
 - Windows PowerShell 5.1 on the computer that runs the scripts. Keep all three in one folder.
+- English Windows on the servers. The install reads the output of `netsh`. In another language it stops before it changes anything.
 - PowerShell remoting from that computer to each server, with an account that is a local admin there.
-- For Let's Encrypt: the [Posh-ACME](https://github.com/rmbolger/Posh-ACME) module (built against 4.37.0) and a DNS zone in Cloudflare.
+- For Let's Encrypt: the [Posh-ACME](https://github.com/rmbolger/Posh-ACME) module (built against 4.37.0) and a DNS zone in Cloudflare. Certificates have ECDSA P-256 keys. There is no setting for RSA, so check that old clients can use them.
 - For email: Microsoft 365 and an Entra app.
 
 ## Compared with CertKit
@@ -106,6 +107,7 @@ Each entry in `Deployments`:
 | `LetsEncrypt` | `Names` on the certificate, and `DnsAlias`, the CNAME target. |
 | `Servers` | Servers that get the certificate. |
 | `Ports` | Ports to check. Without it, ports come from Active Directory, or 443 and 3389. |
+| `CheckNames` | Optional. More host names to check, such as `["app.domain.tld"]`, for sites that have their own binding. Port 443, or `name:port`. Only checked, never installed to. |
 | `UpdateRdp`, `UpdateIisPorts` | See "What an install changes". |
 
 ## Email
@@ -142,7 +144,7 @@ Invoke-Pester .\tests
 
 Used for real on a small group of servers: Let's Encrypt requests through Cloudflare (one name and a wildcard), installs on IIS, SSRS and Remote Desktop, the email, the daily task, and an early renewal with `-Force` that the daily task then installed.
 
-New in 1.3 and not yet used in a real install: adding the intermediate certificate and logging the replaced certificate. The tests run that code with pretend ports. The check for a missing intermediate was tried on real servers.
+Not yet used in a real install: the changes to the install in 1.3 and 1.4 (adding the intermediate certificate, logging the replaced certificate, stopping when bindings cannot be read, and naming what was not put back). The tests run that code with pretend ports. The checks for a missing intermediate and for `CheckNames`, and reading the bindings, were tried on real servers.
 
 Not yet seen for real: a renewal that came due by itself. It is covered by the tests only. Moving to another task account has not been tried.
 

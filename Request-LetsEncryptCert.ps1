@@ -254,10 +254,21 @@ function New-RandomPassword {
 	$secure
 }
 
+function Get-FolderOwner {
+	# SID of the folder's owner.
+	param([Parameter(Mandatory)][string]$Path)
+	(Get-Acl -Path $Path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+}
+
 function Initialize-DataFolder {
-	# Creates the folder and limits it to SYSTEM, Administrators and the current account.
+	# Creates the folder and limits it to SYSTEM, Administrators and the current account. Stops when
+	# another account owns it: an owner can change the permissions back and read the keys.
 	param([Parameter(Mandatory)][string]$Path)
 	if (-not (Test-Path -Path $Path)) { New-Item -ItemType Directory -Path $Path | Out-Null }
+	$owner = Get-FolderOwner -Path $Path
+	if (@('S-1-5-18', 'S-1-5-32-544', [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value) -notcontains $owner) {
+		throw "The data folder '$Path' belongs to another account ($owner). Look at what is in it. If you do not know it, rename the folder. If it is yours, run: icacls `"$Path`" /setowner *S-1-5-32-544 /T. Then run -Setup again."
+	}
 	$acl = New-Object System.Security.AccessControl.DirectorySecurity
 	$acl.SetAccessRuleProtection($true, $false)
 	foreach ($sid in 'S-1-5-18', 'S-1-5-32-544', [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {

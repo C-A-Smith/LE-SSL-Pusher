@@ -31,10 +31,23 @@ The examples use `C:\Scripts` for the scripts and `wcd-wildcard` for the certifi
    Get-ChildItem -Recurse | Unblock-File
    ```
 
-4. Install the Let's Encrypt module:
+4. If Windows says that running scripts is disabled, allow local scripts for your account:
+
+   ```powershell
+   Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
+   ```
+
+5. Install the Let's Encrypt module:
 
    ```powershell
    Install-Module Posh-ACME -RequiredVersion 4.37.0 -Scope AllUsers
+   ```
+
+   If an older server cannot reach the PowerShell Gallery, run these two lines first, in the same window:
+
+   ```powershell
+   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+   Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force
    ```
 
 ### 2. DNS
@@ -230,6 +243,10 @@ Read the `[Error]` lines in the email first. The full logs are in the `logs` fol
 | Certificate request failed | Usually the CNAME or the Cloudflare token. Fix it, then test with `-Staging -Force`. The old certificate stays in use. |
 | Unable to read ... Run -Setup as this account | It ran as another account or on another computer. If the account was right, run `-Setup` again. |
 | Server does not present its certificate | Run `.\DeploySSLCert.ps1 -Deployment <name>` and read the log. |
+| Not repaired by this run | A server does not answer, or a site in `CheckNames` has another certificate. Check that the server and the site run, then run `.\DeploySSLCert.ps1 -Deployment <name> -Force`. SSRS on a port with no certificate at all has to be set by hand. |
+| ... were NOT put back, fix them by hand | An install failed and so did the undo. Each port in the message may have no certificate. Fix this first: run the install again with `-Force`, or set the old thumbprint back with `netsh`. |
+| This script needs a server with English Windows | The bindings could not be read, so nothing was changed. Install on that server by hand. |
+| The data folder belongs to another account | Look at what is in the folder. The message has the command to take it over if it is yours. |
 | Should have been renewed by now | Renewals have failed for days. Fix this first. |
 | The server does not send the intermediate certificate | Install the certificate again: `.\DeploySSLCert.ps1 -Deployment <name> -Force`. This is a warning, so the run still counts as good. |
 | This replaced another certificate | A port had an unrelated certificate. The message has its thumbprint and name. Set `UpdateIisPorts` to `false` if that port should keep its own, then set the old one back with `netsh`. |
@@ -241,6 +258,6 @@ Do not repeat a failing real request. Test with `-Deployment <name> -Staging -Fo
 
 ## Part 5: Undo
 
-- **Failed install:** the script puts the old bindings back by itself when its check fails.
+- **Failed install:** the script puts the old bindings back by itself when its check fails. If it cannot, the error names each port to fix.
 - **Bad certificate:** disable the daily task first, or it installs the bad one again. The previous PFX is next to the current one as `<name>.pfx.bak`. Rename it back and run `.\DeploySSLCert.ps1 -Deployment <name>`. Turn the task on again after a good certificate is issued.
 - **Stop using the scripts:** delete the scheduled task, the `_acme-challenge` CNAMEs, the Cloudflare token and the Entra app. Installed certificates keep working until they expire. The `DataPath` folder holds private keys, so delete it when nothing needs it.

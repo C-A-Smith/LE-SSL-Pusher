@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.4 (2026-12-29)
+
+- **A failed undo is no longer reported as "rolled back".** When an install fails and an old binding cannot be put back, the log and the email name the port, the certificate it had and what it has now.
+- **An install stops before it changes anything when it cannot read the server's bindings.** This happens on servers where Windows is not in English. Before, a working binding could be removed.
+- New setting `CheckNames`: more host names to check, for sites that have their own binding.
+- The log and the email say what was not repaired (a server that does not answer, or a wrong certificate on a `CheckNames` entry) and give the next step.
+- The email has the end of the output whenever a script stops early, also when the log already had a warning. It also has warnings about installing the intermediate certificate.
+- `-Setup` stops when another account owns the data folder.
+- Setup directions for Windows that blocks scripts, and for older servers that cannot reach the PowerShell Gallery.
+
 ## 1.3 (2026-12-29)
 
 - **Limit who can change the script folder.** The directions for 1.2 left this out. If you set up 1.2, do number 2 in `USAGE.md`, Part 1, step 1.

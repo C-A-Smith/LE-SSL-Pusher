@@ -196,15 +196,14 @@ function Invoke-ChildScript {
 }
 
 function Get-RunDetail {
-	# Lines for the email: problems and warnings from the log. When a script failed without logging
-	# why, the end of its output instead. Removes the output file.
+	# Lines for the email: problems and warnings from the log. When a script stopped before its last
+	# log line ("run complete"), also the end of its output. Removes the output file.
 	param([Parameter(Mandatory)][string]$Script, [Parameter(Mandatory)][int]$ExitCode, [Parameter(Mandatory)][string]$LogFile, [Parameter(Mandatory)][string]$OutputPath)
-	$lines = @(if (Test-Path -Path $LogFile) {
-			Get-Content -Path $LogFile | Where-Object { $_ -match '\[Error\]|Mismatch|Unreachable|does not send the intermediate|replaced another certificate' } | Select-Object -First 15
-		})
+	$log = @(if (Test-Path -Path $LogFile) { Get-Content -Path $LogFile })
+	$lines = @($log | Where-Object { $_ -match '\[Error\]|Mismatch|Unreachable|Not repaired|does not send the intermediate|Installing the intermediate|Could not read the intermediate|replaced another certificate' } | Select-Object -First 15)
 	if (Test-Path -Path $OutputPath) {
-		if ($ExitCode -ne 0 -and $lines.Count -eq 0) {
-			$lines = @("$Script stopped. The end of its output:") + @(Get-Content -Path $OutputPath | Where-Object { $_.Trim() } | Select-Object -Last 10)
+		if ($ExitCode -ne 0 -and -not ($log -match 'run complete')) {
+			$lines += @("$Script stopped. The end of its output:") + @(Get-Content -Path $OutputPath | Where-Object { $_.Trim() } | Select-Object -Last 10)
 		}
 		Remove-Item -Path $OutputPath -Force
 	}
