@@ -22,4 +22,4 @@ Open an issue with:
 3. Use example names such as `wcd.domain.tld` in code and docs.
 4. Add a line to [CHANGELOG.md](CHANGELOG.md).
 
-Changes are shared under the [MIT License](LICENSE).
+Changes are shared under the [Apache License 2.0](LICENSE).

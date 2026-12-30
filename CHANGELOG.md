@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- License changed from MIT to the Apache License 2.0. Earlier versions stay under MIT.
+
 ## 1.4 (2026-12-29)
 
 - **A failed undo is no longer reported as "rolled back".** When an install fails and an old binding cannot be put back, the log and the email name the port, the certificate it had and what it has now.

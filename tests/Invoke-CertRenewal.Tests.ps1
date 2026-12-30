@@ -1,6 +1,16 @@
 # Invoke-CertRenewal.Tests.ps1
-# Copyright (c) 2026 Clint Smith
-# MIT License. See the LICENSE file. Keep this notice when you share or change this file.
+# Copyright 2026 Clint Smith
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 # Pester 3.4, Windows PowerShell 5.1. Child scripts and Microsoft Graph are mocked; no email is sent.
 $scriptPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'Invoke-CertRenewal.ps1'

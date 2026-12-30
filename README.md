@@ -159,4 +159,4 @@ This project is not connected with CertKit, Let's Encrypt, Cloudflare, Microsoft
 
 ## License
 
-MIT License, copyright (c) 2026 Clint Smith. You can use, change and share these scripts, also at work or in a product you sell. Keep the copyright notice and the `LICENSE` text with them. They come with no warranty.
+Apache License 2.0, copyright 2026 Clint Smith. You can use, change and share these scripts, also at work or in a product you sell. Keep the copyright notice and the `LICENSE` text with them, and mark files you changed. The license also grants a patent license. The scripts come with no warranty.
