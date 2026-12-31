@@ -144,7 +144,7 @@ Invoke-Pester .\tests
 
 Used for real on a small group of servers: Let's Encrypt requests through Cloudflare (one name and a wildcard), installs on IIS, SSRS and Remote Desktop, the email, the daily task, and an early renewal with `-Force` that the daily task then installed.
 
-Not yet used in a real install: the changes to the install in 1.3 and 1.4 (adding the intermediate certificate, logging the replaced certificate, stopping when bindings cannot be read, and naming what was not put back). The tests run that code with pretend ports. The checks for a missing intermediate and for `CheckNames`, and reading the bindings, were tried on real servers.
+Not yet used in a real install: the changes to the install since 1.3 (adding the intermediate certificate, logging the replaced certificate, stopping when bindings cannot be read, and naming what was not put back). The tests run that code with pretend ports. The checks for a missing intermediate and for `CheckNames`, and reading the bindings, were tried on real servers.
 
 Not yet seen for real: a renewal that came due by itself. It is covered by the tests only. Moving to another task account has not been tried.
 

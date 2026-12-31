@@ -206,11 +206,16 @@ function Invoke-ChildScript {
 }
 
 function Get-RunDetail {
-	# Lines for the email: problems and warnings from the log. When a script stopped before its last
-	# log line ("run complete"), also the end of its output. Removes the output file.
+	# Lines for the email: up to 15 problems and warnings from the log, the worst first. When a script
+	# stopped before its last log line ("run complete"), also the end of its output. Removes the output file.
 	param([Parameter(Mandatory)][string]$Script, [Parameter(Mandatory)][int]$ExitCode, [Parameter(Mandatory)][string]$LogFile, [Parameter(Mandatory)][string]$OutputPath)
 	$log = @(if (Test-Path -Path $LogFile) { Get-Content -Path $LogFile })
-	$lines = @($log | Where-Object { $_ -match '\[Error\]|Mismatch|Unreachable|Not repaired|does not send the intermediate|Installing the intermediate|Could not read the intermediate|replaced another certificate' } | Select-Object -First 15)
+	$found = @($log | Where-Object { $_ -match '\[Error\]|Mismatch|Unreachable|Not repaired|does not send the intermediate|Installing the intermediate|Could not read the intermediate|replaced another certificate' })
+	$notPutBack, $rest = $found.Where({ $_ -match 'NOT put back' }, 'Split')
+	$errorLines, $warningLines = $rest.Where({ $_ -match '\[Error\]' }, 'Split')
+	$sorted = @($notPutBack) + @($errorLines) + @($warningLines)
+	$lines = @($sorted | Select-Object -First 15)
+	if ($sorted.Count -gt 15) { $lines += "$($sorted.Count - 15) more problem lines are in $LogFile" }
 	if (Test-Path -Path $OutputPath) {
 		if ($ExitCode -ne 0 -and -not ($log -match 'run complete')) {
 			$lines += @("$Script stopped. The end of its output:") + @(Get-Content -Path $OutputPath | Where-Object { $_.Trim() } | Select-Object -Last 10)

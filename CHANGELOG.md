@@ -1,7 +1,10 @@
 # Changelog
 
-## Unreleased
+## 1.4.1 (2026-12-31)
 
+- **The email lists errors before warnings.** It has room for 15 problem lines. Before, many warnings could push out the error, also the one about a binding that was not put back. When there are more than 15, it says how many are left out and in which log they are.
+- An install that stops before it changes a binding now says so. Before, the message said "rolled back".
+- `-ListDeployments` shows `CheckNames`, and `-TestDeployment` tests them.
 - License changed from MIT to the Apache License 2.0. Earlier versions stay under MIT.
 
 ## 1.4 (2026-12-29)

@@ -195,7 +195,8 @@
 
 .PARAMETER TestDeployment
     Health check: run the same validation as -SetDeployment (stored keys, certificate paths,
-    Keystore/AuditOnly detection, server DNS and presented certificate per port, RDP/IIS overlap)
+    Keystore/AuditOnly detection, DNS and presented certificate for each server port and each
+    CheckNames entry, RDP/IIS overlap)
     on every deployment, or only those named with -Deployment, without changing anything.
     Exit code 0 if no errors were found, 1 otherwise.
 
@@ -1341,6 +1342,7 @@ function Install-CertificateOnServer {
 			$rdpChanged = $false
 			$rdpPreviousHash = $null
 			$notRestored = @()
+			$rolledBack = $false
 			$intermediatesAdded = @()
 			$intermediateProblem = $null
 			$tsSettings = $null
@@ -1410,7 +1412,7 @@ function Install-CertificateOnServer {
 					$listed = @(netsh http show sslcert 2>$null | Where-Object { $_ -match ':\s*[0-9a-f]{40}\s*$' }).Count
 					$read = @($existingBindings | Where-Object { $_.Thumbprint -match '^[0-9A-F]{40}$' }).Count
 					if ($read -lt $listed) {
-						throw "netsh lists $listed certificate bindings and only $read could be read, so nothing was changed. This script needs a server with English Windows."
+						throw "netsh lists $listed certificate bindings and only $read could be read. This script needs a server with English Windows."
 					}
 					$targets = New-Object System.Collections.Generic.List[PSCustomObject]
 
@@ -1508,6 +1510,9 @@ function Install-CertificateOnServer {
 					}
 				}
 				catch {
+					if (-not $changedBindings.Count -and -not $rdpChanged) {
+						throw [System.Exception]::new("Deployment stopped before any binding was changed: $_", $_.Exception)
+					}
 					# --- ROLLBACK: revert any bindings we changed back to their previous thumbprint ---
 					Write-Warning "Binding update failed, rolling back changed bindings: $_"
 					foreach ($changed in $changedBindings) {
@@ -1546,6 +1551,7 @@ function Install-CertificateOnServer {
 					if ($notRestored.Count) {
 						throw [System.Exception]::new("Deployment failed and these were NOT put back, fix them by hand: $($notRestored -join '; '). Cause: $_", $_.Exception)
 					}
+					$rolledBack = $true
 					throw [System.Exception]::new("Deployment failed and was rolled back: $_", $_.Exception)
 				}
 
@@ -1570,7 +1576,7 @@ function Install-CertificateOnServer {
 					CertificateHasPrivateKey = $false
 					HttpBindings             = @()
 					RdpBinding               = $null
-					RolledBack               = ($notRestored.Count -eq 0)
+					RolledBack               = $rolledBack
 					Error                    = "$_"
 				}
 			}
@@ -2592,18 +2598,26 @@ function Test-DeploymentCandidate {
 		}
 	}
 
-	# --- Servers: DNS and the certificate each port presents today ---
+	# --- Servers and CheckNames: DNS and the certificate each port presents today ---
 	$ports = if (@($Entry.Ports).Count -gt 0) { @($Entry.Ports) } else { @(443, 3389) }
-	$rows = foreach ($server in $Entry.Servers) {
+	$places = @(
+		foreach ($server in $Entry.Servers) { [PSCustomObject]@{ Name = $server; Ports = $ports; Label = 'Server' } }
+		foreach ($item in @($Entry.CheckNames | Where-Object { $_ })) {
+			$hostName, $hostPort = $item -split ':'
+			[PSCustomObject]@{ Name = $hostName; Ports = @($(if ($hostPort) { [int]$hostPort } else { 443 })); Label = 'CheckNames entry' }
+		}
+	)
+	$rows = foreach ($place in $places) {
+		$server = $place.Name
 		try {
 			$addresses = [System.Net.Dns]::GetHostAddresses($server) | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | Select-Object -First 2
 		}
 		catch {
-			$errors.Add("Server '$server' does not resolve in DNS - check the name.")
+			$errors.Add("$($place.Label) '$server' does not resolve in DNS - check the name.")
 			[PSCustomObject]@{ Server = $server; Port = ''; Address = 'DNS lookup failed'; Status = 'Unresolved'; Presented = '' }
 			continue
 		}
-		foreach ($port in $ports) {
+		foreach ($port in $place.Ports) {
 			$check = Test-CertificateCompliance -ComputerName $server -Port $port -ExpectedThumbprint $(if ($expected) { $expected.Thumbprint } else { '-' }) -MaxAttempts 1
 			$status = if ($check.Status -eq 'Unreachable') { 'Unreachable' } elseif (-not $expected) { 'Presents cert' } else { $check.Status }
 			if ($check.Status -eq 'Unreachable') { $warnings.Add("$server`:$port is not reachable over TLS ($($check.Message)).") }
@@ -2876,7 +2890,8 @@ if ($MyInvocation.InvocationName -ne '.') {
 			$configured = @(Get-CertDeployConfig -Path $ConfigPath)
 			$listing = $configured |
 				Select-Object Name, Enabled, AuditOnly, Source, Bucket, StorageKey, LocalPfx,
-				@{ n = 'Servers'; e = { $_.Servers -join ', ' } }, @{ n = 'Ports'; e = { if ($_.Ports.Count) { $_.Ports -join ',' } else { 'auto' } } }, UpdateRdp, UpdateIisPorts |
+				@{ n = 'Servers'; e = { $_.Servers -join ', ' } }, @{ n = 'Ports'; e = { if ($_.Ports.Count) { $_.Ports -join ',' } else { 'auto' } } },
+				@{ n = 'CheckNames'; e = { $_.CheckNames -join ', ' } }, UpdateRdp, UpdateIisPorts |
 				Format-List | Out-String
 			Write-Information $listing.TrimEnd()
 			exit 0

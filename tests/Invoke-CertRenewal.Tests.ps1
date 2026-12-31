@@ -122,6 +122,27 @@ try {
 			Set-Content $l ($want + '[Info] Intermediate certificate installed: CN=x')
 			(Get-RunDetail -Script 'X.ps1' -ExitCode 0 -LogFile $l -OutputPath (Join-Path $workDir 'no.out')) -join '|' | Should Be ($want -join '|')
 		}
+		It 'puts errors before warnings and says how many lines were left out' {
+			$l = Join-Path $workDir 'many.log'
+			Set-Content $l (@(1..16 | ForEach-Object { "[Warning] srv$_ Mismatch" }) + '[Error] srv the install failed')
+			$d = @(Get-RunDetail -Script 'X.ps1' -ExitCode 0 -LogFile $l -OutputPath (Join-Path $workDir 'no.out'))
+			$d[0] | Should Be '[Error] srv the install failed'
+			$d[1] | Should Be '[Warning] srv1 Mismatch'
+			$d.Count | Should Be 16
+			$d[15] | Should Match '^2 more problem lines.*many\.log'
+		}
+		It 'puts a binding that was not put back above all other errors' {
+			$l = Join-Path $workDir 'undo.log'
+			Set-Content $l (@(1..20 | ForEach-Object { "[Error] srv$_ failed" }) + '[Error] srv these were NOT put back, fix them by hand: ipport=x')
+			@(Get-RunDetail -Script 'X.ps1' -ExitCode 0 -LogFile $l -OutputPath (Join-Path $workDir 'no.out'))[0] | Should Match 'NOT put back'
+		}
+		It 'says nothing about left out lines when all 15 fit' {
+			$l = Join-Path $workDir 'fit.log'
+			Set-Content $l @(1..15 | ForEach-Object { "[Warning] srv$_ Mismatch" })
+			$d = @(Get-RunDetail -Script 'X.ps1' -ExitCode 0 -LogFile $l -OutputPath (Join-Path $workDir 'no.out'))
+			$d.Count | Should Be 15
+			$d -join '|' | Should Not Match 'more problem'
+		}
 		It 'puts warnings about the certificate chain and replaced certificates in the email' {
 			$script:mail = ''
 			Mock Send-CertAlert { $script:mail = $Body }

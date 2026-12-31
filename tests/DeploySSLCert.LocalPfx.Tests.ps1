@@ -356,6 +356,9 @@ try {
 					$r = Invoke-Work
 					$script:labels = $english
 					$r.Error | Should Match 'English'
+					$r.Error | Should Match 'before any binding was changed'
+					$r.Error | Should Not Match 'rolled back'
+					$r.RolledBack | Should Be $false
 					$script:bound.Count | Should Be 2
 					$script:bound['0.0.0.0:443'] | Should Be $older.Thumbprint
 					$script:bound['0.0.0.0:9443'] | Should Be $other.Thumbprint
@@ -408,6 +411,25 @@ try {
 			$r = @(Invoke-ComplianceAudit -ServerList 'srv' -Ports 3389 -CheckNames 'app.demo.test', 'web.demo.test:8443' -ExpectedThumbprint $thumb -LogFilePath $log)
 			$r = @($r | ForEach-Object { $_ })
 			($r | ForEach-Object { "$($_.ComputerName):$($_.Port)/$($_.Protocol)" }) -join ' ' | Should Be 'srv:3389/RDP app.demo.test:443/HTTPS web.demo.test:8443/HTTPS'
+		}
+	}
+
+	Describe 'CheckNames in -TestDeployment' {
+		function Test-Name {
+			param([string[]]$Names)
+			$e = $localEntry.Clone(); $e.CheckNames = $Names
+			Test-DeploymentCandidate -Entry (Get-CertDeployConfig -Path (Save-TestConfig 'testnames.json' @($e)))
+		}
+		$script:asked = @()
+		Mock Test-CertificateCompliance { $script:asked += "${ComputerName}:$Port"; [ComplianceCheckResult]@{ ComputerName = $ComputerName; Port = $Port; Status = 'Unreachable'; Message = 'closed' } }
+		It 'tries each name on its own port, 443 without one' {
+			$r = Test-Name '127.0.0.1', '127.0.0.1:8443'
+			$script:asked -join ' ' | Should Be 'localhost:1 127.0.0.1:443 127.0.0.1:8443'
+			$r.Warnings -join '|' | Should Match '127\.0\.0\.1:8443 is not reachable'
+			$r.Errors.Count | Should Be 0
+		}
+		It 'has an error for a name that is not in DNS' {
+			(Test-Name 'nosuchname.invalid').Errors -join '|' | Should Match "CheckNames entry 'nosuchname\.invalid' does not resolve"
 		}
 	}
 
@@ -489,6 +511,10 @@ try {
 		}
 		It '-ListDeployments shows Source' {
 			(Invoke-Child @('-ListDeployments', '-ConfigPath', $mixed)).Output | Should Match 'Source\s+: LocalPfx'
+		}
+		It '-ListDeployments shows CheckNames' {
+			$e = $localEntry.Clone(); $e.CheckNames = @('app.demo.test', 'web.demo.test:8443')
+			(Invoke-Child @('-ListDeployments', '-ConfigPath', (Save-TestConfig 'list.json' @($e)))).Output | Should Match 'CheckNames\s+: app\.demo\.test, web\.demo\.test:8443'
 		}
 	}
 }

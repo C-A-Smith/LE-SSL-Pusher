@@ -245,7 +245,7 @@ Read the `[Error]` lines in the email first. The full logs are in the `logs` fol
 | Server does not present its certificate | Run `.\DeploySSLCert.ps1 -Deployment <name>` and read the log. |
 | Not repaired by this run | A server does not answer, or a site in `CheckNames` has another certificate. Check that the server and the site run, then run `.\DeploySSLCert.ps1 -Deployment <name> -Force`. SSRS on a port with no certificate at all has to be set by hand. |
 | ... were NOT put back, fix them by hand | An install failed and so did the undo. Each port in the message may have no certificate. Fix this first: run the install again with `-Force`, or set the old thumbprint back with `netsh`. |
-| This script needs a server with English Windows | The bindings could not be read, so nothing was changed. Install on that server by hand. |
+| This script needs a server with English Windows | The bindings could not be read, so no binding was changed. Install on that server by hand. |
 | The data folder belongs to another account | Look at what is in the folder. The message has the command to take it over if it is yours. |
 | Should have been renewed by now | Renewals have failed for days. Fix this first. |
 | The server does not send the intermediate certificate | Install the certificate again: `.\DeploySSLCert.ps1 -Deployment <name> -Force`. This is a warning, so the run still counts as good. |
