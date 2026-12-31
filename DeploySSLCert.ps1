@@ -401,6 +401,8 @@ class ComplianceCheckResult {
 	[string] $Message
 	# Issuer of the certificate when the server does not send it along, otherwise empty.
 	[string] $MissingIntermediate
+	# From CheckNames: reported, never a reason to install.
+	[bool] $CheckOnly
 	[datetime] $CheckedAt
 }
 
@@ -435,6 +437,8 @@ function Write-CertDeployLog {
 		[Parameter(Mandatory)][string]$LogFilePath
 	)
 
+	# The email is made from single log lines, so a problem has to fit on one.
+	if ($Level -in 'Warning', 'Error') { $Message = $Message.Trim() -replace '\s*[\r\n]+\s*', ' ' }
 	$timestamp = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss.fff")
 	$prefix = if ($ComputerName) { "[$ComputerName] " } else { "" }
 	$line = "$timestamp [$Level] $prefix$Message"
@@ -1292,15 +1296,15 @@ function Install-CertificateOnServer {
 			function Set-HttpSysBinding {
 				param([string]$Kind, [string]$Endpoint, [string]$Thumbprint, [string]$AppId, [string]$StoreName = 'MY', [bool]$Exists)
 				if ($Exists) {
-					netsh http delete sslcert "$Kind=$Endpoint" 2>$null | Out-Null
+					$said = netsh http delete sslcert "$Kind=$Endpoint" 2>$null
 					if ($LASTEXITCODE -ne 0) {
-						throw "netsh delete sslcert failed on $Kind=$Endpoint (exit code $LASTEXITCODE)"
+						throw "netsh delete sslcert failed on $Kind=$Endpoint (exit code $LASTEXITCODE): $("$said".Trim() -replace '\s+', ' ')"
 					}
 				}
 				$netshArgs = @('http', 'add', 'sslcert', "$Kind=$Endpoint", "certhash=$Thumbprint", "appid=$AppId", "certstorename=$StoreName")
-				& netsh @netshArgs | Out-Null
+				$said = & netsh @netshArgs
 				if ($LASTEXITCODE -ne 0) {
-					throw "netsh add sslcert failed on $Kind=$Endpoint (exit code $LASTEXITCODE)"
+					throw "netsh add sslcert failed on $Kind=$Endpoint (exit code $LASTEXITCODE): $("$said".Trim() -replace '\s+', ' ')"
 				}
 			}
 
@@ -1810,6 +1814,8 @@ function Test-CertificateCompliance {
 		[string]$Deployment,
 		[int]$MaxAttempts = 3,
 		[int]$RetryDelaySeconds = 2,
+		# How long to wait for an answer after connecting. Without a limit, one stuck server stops the run.
+		[int]$TimeoutSeconds = 15,
 		[string]$LogFilePath
 	)
 
@@ -1826,6 +1832,8 @@ function Test-CertificateCompliance {
 			-LogFilePath $LogFilePath -ComputerName $ComputerName -ScriptBlock {
 
 			$tcpClient = New-Object System.Net.Sockets.TcpClient
+			$tcpClient.ReceiveTimeout = $TimeoutSeconds * 1000
+			$tcpClient.SendTimeout = $TimeoutSeconds * 1000
 			$sslStream = $null
 			try {
 				$tcpClient.Connect($ComputerName, $Port)
@@ -1916,11 +1924,11 @@ function Invoke-ComplianceAudit {
 			$serverPorts = if ($Ports.Count -gt 0) { $Ports } else {
 				Get-CertDeploymentPort -ComputerName $computerName -ServiceAccounts $ServiceAccounts -DefaultPorts $DefaultPorts -LogFilePath $LogFilePath
 			}
-			[PSCustomObject]@{ ComputerName = $computerName; Ports = $serverPorts }
+			[PSCustomObject]@{ ComputerName = $computerName; Ports = $serverPorts; CheckOnly = $false }
 		}
 		foreach ($entry in $CheckNames) {
 			$hostName, $hostPort = $entry -split ':'
-			[PSCustomObject]@{ ComputerName = $hostName; Ports = @($(if ($hostPort) { [int]$hostPort } else { 443 })) }
+			[PSCustomObject]@{ ComputerName = $hostName; Ports = @($(if ($hostPort) { [int]$hostPort } else { 443 })); CheckOnly = $true }
 		}
 	)
 
@@ -1932,6 +1940,7 @@ function Invoke-ComplianceAudit {
 			$protocol = if ($port -eq 3389) { 'RDP' } else { 'HTTPS' }
 			$checkResult = Test-CertificateCompliance -ComputerName $computerName -Port $port -ExpectedThumbprint $ExpectedThumbprint `
 				-Protocol $protocol -Deployment $Deployment -MaxAttempts $MaxAttempts -RetryDelaySeconds $RetryDelaySeconds -LogFilePath $LogFilePath
+			$checkResult.CheckOnly = $plan.CheckOnly
 
 			$logLevel = if ($checkResult.Compliant -and -not $checkResult.MissingIntermediate) { "Info" } else { "Warning" }
 			Write-CertDeployLog -Level $logLevel -Message "[$Deployment] Compliance check on port $port [$protocol]: $($checkResult.Status) - $($checkResult.Message)" -ComputerName $computerName -LogFilePath $LogFilePath
@@ -3235,10 +3244,10 @@ if ($MyInvocation.InvocationName -ne '.') {
 			$preAudit = Invoke-ComplianceAudit -ServerList $dep.Servers -ServiceAccounts $dep.ServiceAccounts -Ports $dep.Ports -CheckNames $dep.CheckNames -Deployment $dep.Name `
 				-ExpectedThumbprint $certResult.Thumbprint -MaxAttempts $MaxRetries -RetryDelaySeconds $RetryDelaySeconds -LogFilePath $LogPath
 
-			$deployTargets = @($preAudit | Where-Object { $_.Status -eq 'Mismatch' -and $dep.Servers -contains $_.ComputerName } | Select-Object -ExpandProperty ComputerName -Unique)
+			$deployTargets = @($preAudit | Where-Object { $_.Status -eq 'Mismatch' -and -not $_.CheckOnly -and $dep.Servers -contains $_.ComputerName } | Select-Object -ExpandProperty ComputerName -Unique)
 			$alreadyDone = @($dep.Servers | Where-Object {
 					$server = $_
-					$serverChecks = @($preAudit | Where-Object ComputerName -eq $server)
+					$serverChecks = @($preAudit | Where-Object { $_.ComputerName -eq $server -and -not $_.CheckOnly })
 					$serverChecks.Count -gt 0 -and -not ($serverChecks | Where-Object { -not $_.Compliant })
 				})
 
@@ -3296,7 +3305,7 @@ if ($MyInvocation.InvocationName -ne '.') {
 
 			# A server that does not answer, or a wrong certificate on a CheckNames entry, is reported
 			# and not repaired. Say so, with the next step.
-			$left = @($records | Where-Object { $null -ne $preAudit -and -not $_.Compliant -and $deployTargets -notcontains $_.ComputerName })
+			$left = @($records | Where-Object { $null -ne $preAudit -and -not $_.Compliant -and ($_.CheckOnly -or $deployTargets -notcontains $_.ComputerName) })
 			if ($left.Count) {
 				Write-CertDeployLog -Level Warning -Message "[$($dep.Name)] Not repaired by this run: $(($left | ForEach-Object { "$($_.ComputerName):$($_.Port) ($($_.Status))" }) -join ', '). Check that the server and the site are running. To install again on every server: .\DeploySSLCert.ps1 -Deployment $($dep.Name) -Force" -LogFilePath $LogPath
 			}

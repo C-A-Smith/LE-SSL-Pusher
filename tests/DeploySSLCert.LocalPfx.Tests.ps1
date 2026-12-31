@@ -266,7 +266,7 @@ try {
 				'add' {
 					$h = ($args | Where-Object { $_ -match '^certhash=' }) -replace '^certhash=', ''
 					$isNew = $h -eq $chain.Leaf.Thumbprint
-					if ($script:bound.ContainsKey($ep) -or ($isNew -and $ep -eq $script:failAdd) -or (-not $isNew -and $script:failUndo)) { $global:LASTEXITCODE = 1 }
+					if ($script:bound.ContainsKey($ep) -or ($isNew -and $ep -eq $script:failAdd) -or (-not $isNew -and $script:failUndo)) { $global:LASTEXITCODE = 1; ''; 'SSL Certificate add failed, Error: 1312'; '    A specified logon session does not exist.'; '' }
 					else { $script:bound[$ep] = $h.ToLower() }
 				}
 			}
@@ -318,6 +318,11 @@ try {
 				$script:bound['0.0.0.0:443'] | Should Be $older.Thumbprint
 				$script:bound['0.0.0.0:9443'] | Should Be $other.Thumbprint
 				$r.Error | Should Match 'was rolled back'
+			}
+			It 'gives the reason from netsh on one line' {
+				$script:bound = @{ '0.0.0.0:443' = $older.Thumbprint; '0.0.0.0:9443' = $other.Thumbprint }
+				$script:failAdd = '0.0.0.0:9443'
+				(Invoke-Work).Error | Should Match 'ipport=0\.0\.0\.0:9443 \(exit code 1\): SSL Certificate add failed, Error: 1312 A specified logon session does not exist\.$'
 			}
 			It 'names every binding it could not put back' {
 				$script:bound = @{ '0.0.0.0:443' = $older.Thumbprint; '0.0.0.0:9443' = $other.Thumbprint }
@@ -399,6 +404,36 @@ try {
 		}
 	}
 
+	Describe 'Write-CertDeployLog' {
+		It 'writes a warning or error on one line' {
+			$l = Join-Path $workDir 'lines.log'
+			Write-CertDeployLog -Level Warning -Message "first`r`n  second`n`nthird`r`n" -LogFilePath $l 3>$null
+			$got = @(Get-Content $l)
+			$got.Count | Should Be 1
+			$got[0] | Should Match '\[Warning\] first second third$'
+		}
+		It 'keeps the lines of an info entry' {
+			$l = Join-Path $workDir 'info.log'
+			Write-CertDeployLog -Level Info -Message "first`r`nsecond" -LogFilePath $l
+			@(Get-Content $l).Count | Should Be 2
+		}
+	}
+
+	Describe 'Test-CertificateCompliance' {
+		It 'gives up on a server that connects but never answers' {
+			# Nobody accepts the connection. Windows completes it, and then nothing is ever sent.
+			$silent = New-Object System.Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
+			$silent.Start()
+			try {
+				$watch = [System.Diagnostics.Stopwatch]::StartNew()
+				$r = Test-CertificateCompliance -ComputerName '127.0.0.1' -Port $silent.LocalEndpoint.Port -ExpectedThumbprint $thumb -MaxAttempts 1 -TimeoutSeconds 2 -LogFilePath $log 2>$null
+			}
+			finally { $silent.Stop() }
+			$r.Status | Should Be 'Unreachable'
+			$watch.Elapsed.TotalSeconds | Should BeLessThan 10
+		}
+	}
+
 	Describe 'CheckNames' {
 		function Get-Name { param($Value) $e = $localEntry.Clone(); $e.CheckNames = $Value; Get-CertDeployConfig -Path (Save-TestConfig 'names.json' @($e)) }
 		It 'is read from the config' { (Get-Name @('app.demo.test', 'web.demo.test:8443')).CheckNames -join ',' | Should Be 'app.demo.test,web.demo.test:8443' }
@@ -411,6 +446,7 @@ try {
 			$r = @(Invoke-ComplianceAudit -ServerList 'srv' -Ports 3389 -CheckNames 'app.demo.test', 'web.demo.test:8443' -ExpectedThumbprint $thumb -LogFilePath $log)
 			$r = @($r | ForEach-Object { $_ })
 			($r | ForEach-Object { "$($_.ComputerName):$($_.Port)/$($_.Protocol)" }) -join ' ' | Should Be 'srv:3389/RDP app.demo.test:443/HTTPS web.demo.test:8443/HTTPS'
+			($r | ForEach-Object { $_.CheckOnly }) -join ' ' | Should Be 'False True True'
 		}
 	}
 
@@ -464,7 +500,9 @@ try {
 			$r.Exit | Should Be 2
 			($r.Output -replace '\s+', ' ') | Should Match 'Not repaired by this run: localhost:1 \(Unreachable\).*-Deployment new -Force'
 		}
-		It 'reports a wrong certificate on a CheckNames entry and does not install there' {
+		function Invoke-WithOtherSite {
+			# Runs the script while 127.0.0.1 presents another certificate on a port from CheckNames.
+			param([hashtable]$Change = @{}, [string[]]$Arguments = @())
 			$otherPfx = Join-Path $workDir 'site.pfx'
 			New-TestPfx -Path $otherPfx -Password $pw -Subject 'CN=site.test' | Out-Null
 			$listener = New-Object System.Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
@@ -480,13 +518,23 @@ try {
 			try {
 				$name = "127.0.0.1:$($listener.LocalEndpoint.Port)"
 				$e = $localEntry.Clone(); $e.CheckNames = @($name)
-				$r = Invoke-Child @('-MaxRetries', '1', '-ConfigPath', (Save-TestConfig 'site.json' @($e)), '-SecretsPath', $badSecrets)
+				foreach ($k in $Change.Keys) { $e[$k] = $Change[$k] }
+				$r = Invoke-Child (@('-MaxRetries', '1', '-ConfigPath', (Save-TestConfig 'site.json' @($e)), '-SecretsPath', $badSecrets) + $Arguments)
 			}
 			finally { $listener.Stop(); $running.AsyncWaitHandle.WaitOne(5000) | Out-Null; $server.Dispose() }
+			[pscustomobject]@{ Name = $name; Exit = $r.Exit; Text = $r.Output -replace '\s+', ' ' }
+		}
+		It 'reports a wrong certificate on a CheckNames entry and does not install there' {
+			$r = Invoke-WithOtherSite
 			$r.Exit | Should Be 2
-			$text = $r.Output -replace '\s+', ' '
-			$text | Should Match "Not repaired by this run:.*$([regex]::Escape($name)) \(Mismatch\)"
-			$text | Should Not Match 'Starting deployment'
+			$r.Text | Should Match "Not repaired by this run:.*$([regex]::Escape($r.Name)) \(Mismatch\)"
+			$r.Text | Should Not Match 'Starting deployment'
+		}
+		It 'does not install either when the CheckNames entry is on one of the Servers' {
+			# -WhatIf, so that nothing is installed on this computer if this ever breaks.
+			$r = Invoke-WithOtherSite -Change @{ Servers = @('127.0.0.1') } -Arguments '-WhatIf'
+			$r.Text | Should Match "Not repaired by this run:.*$([regex]::Escape($r.Name)) \(Mismatch\)"
+			$r.Text | Should Not Match 'Drift detected'
 		}
 		It '-TestDeployment checks the PFX without CertKit keys' {
 			$r = Invoke-Child @('-TestDeployment', '-ConfigPath', $cfg, '-SecretsPath', $badSecrets)

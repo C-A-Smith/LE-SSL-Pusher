@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.2 (2026-12-31)
+
+- **A server that connects but never answers no longer stops the run.** The check gives up after 15 seconds for each try and reports the server as unreachable. Before, it waited until Task Scheduler ended the task, and no email was sent.
+- **`CheckNames` never starts an install.** Before, it did when the name was also in `Servers`, such as `srv1:8443` for `srv1`.
+- When `netsh` fails, the log and the email have its own message, not only the exit code.
+- Warnings and errors are one line in the log, so the email has all of the text.
+
 ## 1.4.1 (2026-12-31)
 
 - **The email lists errors before warnings.** It has room for 15 problem lines. Before, many warnings could push out the error, also the one about a binding that was not put back. When there are more than 15, it says how many are left out and in which log they are.
