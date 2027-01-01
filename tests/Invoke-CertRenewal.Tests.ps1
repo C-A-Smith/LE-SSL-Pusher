@@ -116,6 +116,31 @@ try {
 				(Get-RunDetail -Script 'X.ps1' -ExitCode 2 -LogFile $l -OutputPath $o) -join '|' | Should Be '[Warning] port 443 Mismatch'
 			}
 		}
+		It 'says that a script was stopped and shows its last log lines' {
+			$script:mail = ''
+			Mock Send-CertAlert { $script:mail = $Body }
+			Mock Invoke-ChildScript {
+				Set-Content -Path $Arguments[[array]::IndexOf($Arguments, '-LogPath') + 1] -Value '[Info] asking srv9 for its bindings'
+				$STOPPED_EXIT
+			} -ParameterFilter { $Script -like '*DeploySSLCert.ps1' }
+			Invoke-RenewalRun @run -Now $tuesday | Should Be 1
+			Mock Invoke-ChildScript { 0 } -ParameterFilter { $Script -like '*DeploySSLCert.ps1' }
+			$script:mail | Should Match 'Install and check: stopped, it was not finished after 25 minutes'
+			$script:mail | Should Match 'asking srv9 for its bindings'
+			$script:mail | Should Match '-AuditOnly'
+		}
+		It 'shows the output of a stopped script that has no log' {
+			$o = Join-Path $workDir 'nolog.out'
+			Set-Content $o 'the last output'
+			$d = (Get-RunDetail -Script 'Request-LetsEncryptCert.ps1' -ExitCode $STOPPED_EXIT -LogFile (Join-Path $workDir 'nolog.log') -OutputPath $o) -join '|'
+			$d | Should Match 'the last output'
+			$d | Should Not Match '-AuditOnly'
+			Test-Path $o | Should Be $false
+		}
+		It 'gives both scripts together less than the 1 hour of the scheduled task' {
+			$SCRIPT_LIMIT_MINUTES | Should BeGreaterThan 0
+			2 * $SCRIPT_LIMIT_MINUTES | Should BeLessThan 55
+		}
 		It 'keeps warnings about installing the intermediate and about what was not repaired' {
 			$l = Join-Path $workDir 'warn.log'
 			$want = '[Warning] Installing the intermediate certificate failed: denied', '[Warning] Could not read the intermediate certificates in the PFX: x', '[Warning] Not repaired by this run: a:443'
@@ -258,6 +283,22 @@ try {
 			Invoke-ChildScript -Script $child -OutputPath $out | Should Be 1
 			Get-Content $out -Raw | Should Match 'started'
 			Get-Content $out -Raw | Should Match 'the real reason'
+		}
+		It 'passes a folder that has a space and ends with a backslash' {
+			$child = Join-Path $workDir 'folder.ps1'
+			Set-Content $child 'param([string]$A, [string]$B) if ($A -eq "C:\a b\" -and $B -eq "next") { exit 5 } else { exit 6 }'
+			Invoke-ChildScript -Script $child -Arguments @('-A', 'C:\a b\', '-B', 'next') | Should Be 5
+		}
+		It 'stops a script that hangs, with the programs it started, and keeps its output' {
+			$child = Join-Path $workDir 'hang.ps1'
+			$out = Join-Path $workDir 'hang.out'
+			$id = Join-Path $workDir 'hang.pid'
+			Set-Content $child "Write-Output 'before the hang'; `$p = Start-Process ping.exe -ArgumentList '-n 90 127.0.0.1' -NoNewWindow -PassThru; Set-Content '$id' `$p.Id; `$p.WaitForExit()"
+			$watch = [Diagnostics.Stopwatch]::StartNew()
+			Invoke-ChildScript -Script $child -OutputPath $out -TimeoutSec 15 | Should Be $STOPPED_EXIT
+			$watch.Elapsed.TotalSeconds | Should BeLessThan 45
+			Get-Content $out -Raw | Should Match 'before the hang'
+			Get-Process -Id (Get-Content $id) -ErrorAction SilentlyContinue | Should BeNullOrEmpty
 		}
 	}
 }

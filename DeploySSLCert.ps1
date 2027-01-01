@@ -450,9 +450,16 @@ function Write-CertDeployLog {
 		"Verbose" { Write-Verbose $line }
 	}
 
-	$mutex = New-Object System.Threading.Mutex($false, "Global\CertDeployLogMutex")
+	# The lock keeps lines from parallel runs apart. Without it the line is still written.
+	$mutex = $null
+	$owned = $false
 	try {
-		[void]$mutex.WaitOne(5000)
+		$mutex = New-Object System.Threading.Mutex($false, "Global\CertDeployLogMutex")
+		$owned = $mutex.WaitOne(5000)
+	}
+	catch [System.Threading.AbandonedMutexException] { $owned = $true } # its last holder was stopped
+	catch { Write-Verbose "No lock for the log file: $_" }
+	try {
 		Add-Content -Path $LogFilePath -Value $line -Encoding UTF8
 	}
 	catch {
@@ -460,8 +467,8 @@ function Write-CertDeployLog {
 		Write-Warning "Failed to write to log file '$LogFilePath': $_"
 	}
 	finally {
-		$mutex.ReleaseMutex()
-		$mutex.Dispose()
+		if ($owned) { $mutex.ReleaseMutex() }
+		if ($mutex) { $mutex.Dispose() }
 	}
 }
 

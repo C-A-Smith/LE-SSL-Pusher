@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.3 (2027-01-01)
+
+- **A request or install that hangs no longer ends the daily run without an email.** `Invoke-CertRenewal.ps1` gives each script 25 minutes, then stops it, and the email says so with the end of its log. Before, Task Scheduler ended the whole task after 1 hour and nothing was sent.
+- A busy or blocked log file lock no longer stops a script. The line is written without the lock.
+- `-DataPath` and `-ConfigPath` can have a space and end with a backslash.
+
 ## 1.4.2 (2026-12-31)
 
 - **A server that connects but never answers no longer stops the run.** The check gives up after 15 seconds for each try and reports the server as unreachable. Before, it waited until Task Scheduler ended the task, and no email was sent.

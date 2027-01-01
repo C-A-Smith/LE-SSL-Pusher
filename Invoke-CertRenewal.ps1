@@ -25,6 +25,9 @@
     certificate, a certificate cannot be read, or one has under 25% of its life left. A status
     email also goes out every Monday. If Monday's email does not arrive, the task has stopped.
 
+    Each script gets 25 minutes. One that takes longer is stopped and the email says so. Keep the
+    time limit of the scheduled task at 1 hour or more, so the email can still go out.
+
     Logs and reports are written to <DataPath>\logs.
 
     Settings in the "Defaults" block of the config. AlertFrom and AlertTo are required for the
@@ -73,6 +76,8 @@ $ALERT_FROM = Get-CertDeployDefault -Path $ConfigPath -Name 'AlertFrom' -Default
 $ALERT_TO = @(Get-CertDeployDefault -Path $ConfigPath -Name 'AlertTo' -Default @())
 $ALERT_FILE = 'alert.secret.xml'
 $LOW_LIFE_FRACTION = 0.25
+$SCRIPT_LIMIT_MINUTES = 25 # for each script; two of them must fit in the 1 hour of the scheduled task
+$STOPPED_EXIT = 124 # exit code for a script that was stopped at that limit
 
 function Test-LowLife {
 	# True when under 25% of the certificate's life is left. Works for 90, 64 and 45 day certificates.
@@ -137,12 +142,14 @@ function Get-RunSummary {
 		$lines.Add($line)
 	}
 
-	$requestText = if ($RequestExit -eq 0) { 'OK' } else { 'failed' }
+	$stoppedText = "stopped, it was not finished after $SCRIPT_LIMIT_MINUTES minutes"
+	$requestText = switch ($RequestExit) { 0 { 'OK' } $STOPPED_EXIT { $stoppedText } default { 'failed' } }
 	$deployText = switch ($DeployExit) {
 		0 { 'OK, every server presents its certificate' }
 		1 { 'a certificate or setting could not be read' }
 		2 { 'at least one server does not present its certificate or did not answer' }
 		3 { 'the check of the servers did not finish' }
+		$STOPPED_EXIT { $stoppedText }
 		default { 'failed' }
 	}
 	$lines.Add('')
@@ -198,16 +205,41 @@ function Send-CertAlert {
 
 function Invoke-ChildScript {
 	# Runs a script in its own powershell.exe and returns its exit code. OutputPath gets all its output.
-	param([Parameter(Mandatory)][string]$Script, [string[]]$Arguments = @(), [string]$OutputPath)
-	$output = & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $Script @Arguments 2>&1 | ForEach-Object { "$_" }
-	$exit = $LASTEXITCODE
-	if ($OutputPath) { Set-Content -Path $OutputPath -Value @($output) -Encoding UTF8 }
+	# After TimeoutSec it stops the script and the programs it started, and returns $STOPPED_EXIT.
+	param([Parameter(Mandatory)][string]$Script, [string[]]$Arguments = @(), [string]$OutputPath, [int]$TimeoutSec = ($SCRIPT_LIMIT_MINUTES * 60))
+
+	# Quotes each argument. A backslash at the end is doubled, or it would escape the closing quote.
+	$quoted = @($Script) + $Arguments | ForEach-Object { '"' + ($_ -replace '(\\+)$', '$1$1') + '"' }
+	$start = New-Object System.Diagnostics.ProcessStartInfo
+	$start.FileName = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+	$start.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File $($quoted -join ' ')"
+	$start.WorkingDirectory = (Get-Location -PSProvider FileSystem).ProviderPath
+	$start.UseShellExecute = $false
+	$start.RedirectStandardOutput = $true
+	$start.RedirectStandardError = $true
+
+	$process = [System.Diagnostics.Process]::Start($start)
+	try {
+		$streams = @($process.StandardOutput.ReadToEndAsync(), $process.StandardError.ReadToEndAsync())
+		if ($process.WaitForExit($TimeoutSec * 1000)) { $exit = $process.ExitCode }
+		else {
+			$exit = $STOPPED_EXIT
+			$null = & "$env:SystemRoot\System32\taskkill.exe" /PID $process.Id /T /F 2>&1
+			if (-not $process.WaitForExit(10000)) { $process.Kill() }
+		}
+		# A program that is still running can hold the output open, so this wait has a limit too.
+		$text = foreach ($stream in $streams) { if ($stream.Wait(10000)) { $stream.Result } }
+		if ($OutputPath) { Set-Content -Path $OutputPath -Value (@($text) -join '') -Encoding UTF8 }
+	}
+	catch { Write-Warning "Could not stop $Script or read all of its output: $_" }
+	finally { $process.Dispose() }
 	$exit
 }
 
 function Get-RunDetail {
 	# Lines for the email: up to 15 problems and warnings from the log, the worst first. When a script
-	# stopped before its last log line ("run complete"), also the end of its output. Removes the output file.
+	# stopped before its last log line ("run complete"), also the end of its output, or the end of its
+	# log when it was stopped at the time limit. Removes the output file.
 	param([Parameter(Mandatory)][string]$Script, [Parameter(Mandatory)][int]$ExitCode, [Parameter(Mandatory)][string]$LogFile, [Parameter(Mandatory)][string]$OutputPath)
 	$log = @(if (Test-Path -Path $LogFile) { Get-Content -Path $LogFile })
 	$found = @($log | Where-Object { $_ -match '\[Error\]|Mismatch|Unreachable|Not repaired|does not send the intermediate|Installing the intermediate|Could not read the intermediate|replaced another certificate' })
@@ -216,8 +248,14 @@ function Get-RunDetail {
 	$sorted = @($notPutBack) + @($errorLines) + @($warningLines)
 	$lines = @($sorted | Select-Object -First 15)
 	if ($sorted.Count -gt 15) { $lines += "$($sorted.Count - 15) more problem lines are in $LogFile" }
+	$timedOut = $ExitCode -eq $STOPPED_EXIT
+	if ($timedOut) {
+		$lines += "$Script was stopped after $SCRIPT_LIMIT_MINUTES minutes."
+		if ($Script -eq 'DeploySSLCert.ps1') { $lines += 'If it was installing, a server can be without its certificate. Run DeploySSLCert.ps1 -AuditOnly to check, and without -AuditOnly to repair.' }
+		if ($log) { $lines += @('The end of its log:') + @($log | Where-Object { $_.Trim() } | Select-Object -Last 10) }
+	}
 	if (Test-Path -Path $OutputPath) {
-		if ($ExitCode -ne 0 -and -not ($log -match 'run complete')) {
+		if ($ExitCode -ne 0 -and -not ($timedOut -and $log) -and -not ($log -match 'run complete')) {
 			$lines += @("$Script stopped. The end of its output:") + @(Get-Content -Path $OutputPath | Where-Object { $_.Trim() } | Select-Object -Last 10)
 		}
 		Remove-Item -Path $OutputPath -Force

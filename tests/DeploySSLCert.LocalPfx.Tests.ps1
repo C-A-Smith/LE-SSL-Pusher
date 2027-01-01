@@ -417,6 +417,29 @@ try {
 			Write-CertDeployLog -Level Info -Message "first`r`nsecond" -LogFilePath $l
 			@(Get-Content $l).Count | Should Be 2
 		}
+		It 'writes the line when another process holds the lock' {
+			$l = Join-Path $workDir 'held.log'
+			$holder = [powershell]::Create()
+			$holder.AddScript('$m = New-Object System.Threading.Mutex($false, "Global\CertDeployLogMutex"); [void]$m.WaitOne(); Start-Sleep -Seconds 9; $m.ReleaseMutex(); $m.Dispose()') | Out-Null
+			$wait = $holder.BeginInvoke()
+			Start-Sleep -Seconds 1
+			try { { Write-CertDeployLog -Level Info -Message 'kept' -LogFilePath $l } | Should Not Throw }
+			finally { $holder.EndInvoke($wait); $holder.Dispose() }
+			@(Get-Content $l).Count | Should Be 1
+		}
+		It 'writes the line when the last holder of the lock was stopped' {
+			$l = Join-Path $workDir 'left.log'
+			$keep = New-Object System.Threading.Mutex($false, 'Global\CertDeployLogMutex')
+			& powershell.exe -NoProfile -Command '$m = New-Object System.Threading.Mutex($false, ''Global\CertDeployLogMutex''); [void]$m.WaitOne(); [Diagnostics.Process]::GetCurrentProcess().Kill()'
+			try { Write-CertDeployLog -Level Info -Message 'kept' -LogFilePath $l 3>$null } finally { $keep.Dispose() }
+			@(Get-Content $l -ErrorAction SilentlyContinue).Count | Should Be 1
+		}
+		It 'writes the line when the lock cannot be opened' {
+			$l = Join-Path $workDir 'denied.log'
+			Mock New-Object { throw 'Access to the path is denied.' } -ParameterFilter { $TypeName -eq 'System.Threading.Mutex' }
+			{ Write-CertDeployLog -Level Info -Message 'kept' -LogFilePath $l } | Should Not Throw
+			@(Get-Content $l).Count | Should Be 1
+		}
 	}
 
 	Describe 'Test-CertificateCompliance' {
