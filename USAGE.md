@@ -234,6 +234,7 @@ Keep the PFX and this file in a folder only that account and administrators can 
 | New Cloudflare token | Run `.\Request-LetsEncryptCert.ps1 -Setup` and type it. Delete the old token only after a `-Staging -Force` request says `Issued`. `NotDue` proves nothing, because the token was not used. |
 | New email secret | Run `.\Invoke-CertRenewal.ps1 -SetupAlert`, then `-TestAlert`. |
 | Turn the email off | Take `AlertFrom` and `AlertTo` out of the config, and delete `CertDeploy.config.json.last-good` next to it. The daily run then ends with exit code 1 on Mondays, because it cannot send the status email. |
+| New version of the scripts | Copy all three `.ps1` files in, then run `.\Invoke-CertRenewal.ps1 -NoDeploy; "Exit code: $LASTEXITCODE"`. Expected: exit code 0. Do not skip this: if `DeploySSLCert.ps1` is missing or damaged, the daily run cannot send an email. |
 | Task account's Windows password | Type the new one in the task's properties, then start the task by hand. A task that cannot start sends no email. |
 | Another task account or computer | Run `-Setup` and `-SetupAlert` again as that account, then `.\Request-LetsEncryptCert.ps1` so the PFX gets the new password. |
 
