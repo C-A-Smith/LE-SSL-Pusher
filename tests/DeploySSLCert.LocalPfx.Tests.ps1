@@ -497,6 +497,13 @@ try {
 			Assert-MockCalled Invoke-Command -Times 1 -Exactly -Scope It -ParameterFilter { ($ComputerName -join ',') -eq 'srv1.demo.test,srv2.demo.test' -and ($ArgumentList[1] -join ',') -eq 'CertDeploy_srv1,CertDeploy_srv2' }
 			Get-Content $l -Raw | Should Match 'srv1\.demo\.test.*CertDeploy_srv1'
 		}
+		It 'changes nothing with -WhatIf' {
+			Mock Invoke-Command { }
+			$WhatIfPreference = $true
+			Remove-StagingFolder -ServerList 'srv1' -LogFilePath (Join-Path $workDir 'whatif.log') | Should Be $true
+			$WhatIfPreference = $false
+			Assert-MockCalled Invoke-Command -Times 0 -Exactly -Scope It
+		}
 		It 'says so when a server cannot be checked' {
 			$l = Join-Path $workDir 'staging2.log'
 			Mock Invoke-Command { throw 'srv1 does not answer' }

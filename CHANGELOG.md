@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.5 (2027-01-01)
+
+- An unexpected error in the daily run itself now gives an email with the error text. Before, it only ended with exit code 1.
+- The email is tried 3 times, one minute apart, so a short outage does not lose it. `-TestAlert` still tries once.
+- `-RemoveLeftovers -WhatIf` changes nothing. In 1.4.4 it did remove a leftover file.
+- Directions for turning the email off.
+
 ## 1.4.4 (2027-01-01)
 
 - **Correction to 1.4.3: the repair step in the "stopped" email was wrong.** A port that lost its certificate is not repaired by a normal run. The email and the directions now say to install again with `-Force`, and to bind SSRS by hand.

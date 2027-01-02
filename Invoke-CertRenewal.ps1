@@ -201,8 +201,8 @@ function Save-AlertSecret {
 }
 
 function Send-CertAlert {
-	# Sends one plain text email through Microsoft Graph. Throws when it cannot.
-	param([Parameter(Mandatory)][string]$Subject, [Parameter(Mandatory)][string]$Body, [string]$DataPath = $script:DataPath)
+	# Sends one plain text email through Microsoft Graph. Throws when it cannot after Attempts tries.
+	param([Parameter(Mandatory)][string]$Subject, [Parameter(Mandatory)][string]$Body, [string]$DataPath = $script:DataPath, [int]$Attempts = 3)
 
 	if (-not $ALERT_FROM -or -not $ALERT_TO) { throw "Set AlertFrom and AlertTo in the Defaults of $ConfigPath." }
 	$file = Join-Path -Path $DataPath -ChildPath $ALERT_FILE
@@ -210,12 +210,6 @@ function Send-CertAlert {
 	catch { throw "Unable to read '$file' as $([System.Security.Principal.WindowsIdentity]::GetCurrent().Name). Run -SetupAlert as this account on this computer. ($_)" }
 
 	[System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
-	$token = Invoke-RestMethod -Method Post -Uri "https://login.microsoftonline.com/$($saved.TenantId)/oauth2/v2.0/token" -TimeoutSec 60 -ErrorAction Stop -Body @{
-		grant_type    = 'client_credentials'
-		scope         = 'https://graph.microsoft.com/.default'
-		client_id     = $saved.Client.UserName
-		client_secret = $saved.Client.GetNetworkCredential().Password
-	}
 	$json = @{
 		message         = @{
 			subject      = $Subject
@@ -224,8 +218,25 @@ function Send-CertAlert {
 		}
 		saveToSentItems = $false
 	} | ConvertTo-Json -Depth 6
-	Invoke-RestMethod -Method Post -Uri "https://graph.microsoft.com/v1.0/users/$ALERT_FROM/sendMail" -TimeoutSec 60 -ErrorAction Stop `
-		-Headers @{ Authorization = "Bearer $($token.access_token)" } -ContentType 'application/json; charset=utf-8' -Body ([System.Text.Encoding]::UTF8.GetBytes($json)) | Out-Null
+	# A short outage must not lose the email. 3 tries fit in the time limit of the task.
+	for ($try = 1; ; $try++) {
+		try {
+			$token = Invoke-RestMethod -Method Post -Uri "https://login.microsoftonline.com/$($saved.TenantId)/oauth2/v2.0/token" -TimeoutSec 30 -ErrorAction Stop -Body @{
+				grant_type    = 'client_credentials'
+				scope         = 'https://graph.microsoft.com/.default'
+				client_id     = $saved.Client.UserName
+				client_secret = $saved.Client.GetNetworkCredential().Password
+			}
+			Invoke-RestMethod -Method Post -Uri "https://graph.microsoft.com/v1.0/users/$ALERT_FROM/sendMail" -TimeoutSec 30 -ErrorAction Stop `
+				-Headers @{ Authorization = "Bearer $($token.access_token)" } -ContentType 'application/json; charset=utf-8' -Body ([System.Text.Encoding]::UTF8.GetBytes($json)) | Out-Null
+			return
+		}
+		catch {
+			if ($try -ge $Attempts) { throw }
+			Write-Warning "Try $try to send the email failed, next one in a minute: $_"
+			Start-Sleep -Seconds 60
+		}
+	}
 }
 
 function Invoke-ChildScript {
@@ -350,6 +361,19 @@ function Invoke-RenewalRun {
 	if ($summary.Failed -or $emailFailed) { 1 } else { 0 }
 }
 
+function Invoke-GuardedRun {
+	# Invoke-RenewalRun, and an email when it fails in a way it does not handle itself.
+	param([Parameter(Mandatory)][string]$ConfigPath, [Parameter(Mandatory)][string]$DataPath, [switch]$NoDeploy)
+	try { return Invoke-RenewalRun -ConfigPath $ConfigPath -DataPath $DataPath -NoDeploy:$NoDeploy }
+	catch {
+		$problem = "The daily run stopped with an unexpected error: $_"
+		Write-Error "$problem ($($_.InvocationInfo.PositionMessage))" -ErrorAction Continue
+		try { Send-CertAlert -Subject "Certificate problem on $env:COMPUTERNAME" -Body "$problem`r`n`r`nLogs: $(Join-Path -Path $DataPath -ChildPath 'logs') on $env:COMPUTERNAME" -DataPath $DataPath }
+		catch { Write-Error "The email failed: $_" -ErrorAction Continue }
+	}
+	1
+}
+
 
 # ============================================================
 # MAIN
@@ -364,11 +388,11 @@ if ($MyInvocation.InvocationName -ne '.') {
 			exit 0
 		}
 		if ($TestAlert) {
-			Send-CertAlert -Subject "Certificate alert test from $env:COMPUTERNAME" -Body 'This is a test. The alert email works.' -DataPath $DataPath
+			Send-CertAlert -Subject "Certificate alert test from $env:COMPUTERNAME" -Body 'This is a test. The alert email works.' -DataPath $DataPath -Attempts 1
 			Write-Information "Test email sent to $($ALERT_TO -join ', ')."
 			exit 0
 		}
-		exit (Invoke-RenewalRun -ConfigPath $ConfigPath -DataPath $DataPath -NoDeploy:$NoDeploy)
+		exit (Invoke-GuardedRun -ConfigPath $ConfigPath -DataPath $DataPath -NoDeploy:$NoDeploy)
 	}
 	catch {
 		Write-Error "$_" -ErrorAction Continue

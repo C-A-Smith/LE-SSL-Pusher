@@ -1673,6 +1673,8 @@ function Remove-StagingFolder {
 	# Removes what a stopped install left behind. True when every server could be checked.
 	param([Parameter(Mandatory)][string[]]$ServerList, [Parameter(Mandatory)][string]$LogFilePath)
 	$names = [string[]]@($ServerList | ForEach-Object { "CertDeploy_$($_.Split('.')[0])" } | Sort-Object -Unique)
+	# -WhatIf does not reach the servers, so stop here.
+	if ($WhatIfPreference) { Write-Information "What if: look for and remove C:\Windows\Temp\CertDeploy_<server> on $($ServerList -join ', ')."; return $true }
 	$problems = @()
 	try {
 		Invoke-Command -ComputerName $ServerList -ScriptBlock $REMOVE_STAGING_BLOCK -ArgumentList 'C:\Windows\Temp', $names -ErrorAction SilentlyContinue -ErrorVariable problems |

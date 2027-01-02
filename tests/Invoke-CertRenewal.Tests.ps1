@@ -225,6 +225,28 @@ try {
 		}
 	}
 
+	Describe 'Invoke-GuardedRun' {
+		$script:mail = ''
+		Mock Send-CertAlert { $script:mail = "$Subject|$Body" }
+		$run = @{ ConfigPath = $config; DataPath = $workDir }
+		It 'passes the exit code on and sends nothing itself' {
+			Mock Invoke-RenewalRun { 0 }
+			Invoke-GuardedRun @run -NoDeploy | Should Be 0
+			Assert-MockCalled Invoke-RenewalRun -Times 1 -Exactly -Scope It -ParameterFilter { $NoDeploy -and $ConfigPath -eq $config -and $DataPath -eq $workDir }
+			Assert-MockCalled Send-CertAlert -Times 0 -Exactly -Scope It
+		}
+		It 'sends the error text when the run fails in an unexpected way' {
+			Mock Invoke-RenewalRun { throw 'something new' }
+			Invoke-GuardedRun @run 2>$null | Should Be 1
+			$script:mail | Should Match '^Certificate problem on .*something new'
+		}
+		It 'ends with an error when that email fails too' {
+			Mock Invoke-RenewalRun { throw 'something new' }
+			Mock Send-CertAlert { throw 'no route' }
+			Invoke-GuardedRun @run 2>$null | Should Be 1
+		}
+	}
+
 	Describe 'Get-DeploymentCertificate' {
 		$pw = New-TestPassword
 		New-TestPfx -Path $pfx -Password $pw | Out-Null
@@ -263,6 +285,20 @@ try {
 				$m = ([Text.Encoding]::UTF8.GetString($Body) | ConvertFrom-Json).message
 				$m.subject -eq 'Certificates OK' -and $m.toRecipients[0].emailAddress.address -eq 'admin@demo.test' -and $m.body.content -eq 'line 1' -and $Headers.Authorization -eq 'Bearer test-access'
 			}
+		}
+		It 'tries again when Microsoft 365 does not answer' {
+			Mock Start-Sleep { }
+			Mock Import-Clixml { @{ TenantId = 't'; Client = (New-Object pscredential 'c', (New-TestPassword)) } }
+			$script:tries = 0
+			Mock Invoke-RestMethod { $script:tries++; if ($script:tries -lt 3) { throw 'no answer' } } -ParameterFilter { $Uri -like 'https://graph.microsoft.com/*' }
+			Send-CertAlert -Subject 's' -Body 'b' -DataPath $workDir 3>$null
+			$script:tries | Should Be 3
+			Assert-MockCalled Start-Sleep -Times 2 -Exactly -Scope It -ParameterFilter { $Seconds -eq 60 }
+			$script:tries = -10
+			{ Send-CertAlert -Subject 's' -Body 'b' -DataPath $workDir 3>$null } | Should Throw 'no answer'
+			$script:tries | Should Be -7
+			{ Send-CertAlert -Subject 's' -Body 'b' -DataPath $workDir -Attempts 1 } | Should Throw 'no answer'
+			$script:tries | Should Be -6
 		}
 	}
 
