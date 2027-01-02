@@ -473,6 +473,38 @@ try {
 		}
 	}
 
+	Describe 'Remove-StagingFolder' {
+		$root = Join-Path $workDir 'wintemp'
+		New-Item -ItemType Directory -Path $root | Out-Null
+		It 'removes the certificate file and its folder, and leaves the rest' {
+			foreach ($d in 'CertDeploy_srv1', 'CertDeploy_other') { New-Item -ItemType Directory -Path "$root\$d" | Out-Null; Set-Content "$root\$d\new_cert.pfx" 'x' }
+			& $REMOVE_STAGING_BLOCK $root @('CertDeploy_srv1', 'CertDeploy_none') | Should Be "$root\CertDeploy_srv1"
+			Test-Path "$root\CertDeploy_srv1" | Should Be $false
+			Test-Path "$root\CertDeploy_other\new_cert.pfx" | Should Be $true
+		}
+		It 'does not touch other files behind a link' {
+			$keep = Join-Path $workDir 'keep'
+			New-Item -ItemType Directory -Path $keep | Out-Null; Set-Content "$keep\file.txt" 'x'
+			New-Item -ItemType Junction -Path "$root\CertDeploy_link" -Value $keep | Out-Null
+			& $REMOVE_STAGING_BLOCK $root @('CertDeploy_link') | Out-Null
+			Test-Path "$keep\file.txt" | Should Be $true
+			Test-Path "$root\CertDeploy_link" | Should Be $false
+		}
+		It 'asks every server for its folder and logs what was removed' {
+			$l = Join-Path $workDir 'staging.log'
+			Mock Invoke-Command { [pscustomobject]@{ PSComputerName = 'srv1.demo.test' } | Add-Member -MemberType ScriptMethod -Name ToString -Value { 'C:\Windows\Temp\CertDeploy_srv1' } -Force -PassThru }
+			Remove-StagingFolder -ServerList 'srv1.demo.test', 'srv2.demo.test' -LogFilePath $l | Should Be $true
+			Assert-MockCalled Invoke-Command -Times 1 -Exactly -Scope It -ParameterFilter { ($ComputerName -join ',') -eq 'srv1.demo.test,srv2.demo.test' -and ($ArgumentList[1] -join ',') -eq 'CertDeploy_srv1,CertDeploy_srv2' }
+			Get-Content $l -Raw | Should Match 'srv1\.demo\.test.*CertDeploy_srv1'
+		}
+		It 'says so when a server cannot be checked' {
+			$l = Join-Path $workDir 'staging2.log'
+			Mock Invoke-Command { throw 'srv1 does not answer' }
+			Remove-StagingFolder -ServerList 'srv1' -LogFilePath $l 3>$null | Should Be $false
+			Get-Content $l -Raw | Should Match 'does not answer'
+		}
+	}
+
 	Describe 'CheckNames in -TestDeployment' {
 		function Test-Name {
 			param([string[]]$Names)

@@ -193,6 +193,10 @@
 .PARAMETER ListDeployments
     Show the deployments in the config file and exit.
 
+.PARAMETER RemoveLeftovers
+    Removes the copy of the PFX that a stopped install can leave in C:\Windows\Temp on a server, and
+    stops. Installs nothing. Exit code 1 when a server could not be checked. The daily run uses it.
+
 .PARAMETER TestDeployment
     Health check: run the same validation as -SetDeployment (stored keys, certificate paths,
     Keystore/AuditOnly detection, DNS and presented certificate for each server port and each
@@ -312,6 +316,7 @@ param(
 	[switch]$RemoveDeployment,
 	[switch]$ListDeployments,
 	[switch]$TestDeployment,
+	[switch]$RemoveLeftovers,
 	[string]$StorageKey,
 	[string[]]$Servers,
 	[int[]]$Ports,
@@ -1652,6 +1657,32 @@ function Install-CertificateOnServer {
 	$result
 }
 
+# Runs on a server. Removes only the PFX copy and its then empty folder, so a link to another folder is safe.
+$REMOVE_STAGING_BLOCK = {
+	param([string]$Root, [string[]]$Names)
+	foreach ($name in $Names) {
+		$folder = Join-Path -Path $Root -ChildPath $name
+		if (-not (Test-Path -Path $folder)) { continue }
+		if (Test-Path -Path "$folder\new_cert.pfx") { Remove-Item -Path "$folder\new_cert.pfx" -Force -ErrorAction Stop }
+		[System.IO.Directory]::Delete($folder, $false)
+		$folder
+	}
+}
+
+function Remove-StagingFolder {
+	# Removes what a stopped install left behind. True when every server could be checked.
+	param([Parameter(Mandatory)][string[]]$ServerList, [Parameter(Mandatory)][string]$LogFilePath)
+	$names = [string[]]@($ServerList | ForEach-Object { "CertDeploy_$($_.Split('.')[0])" } | Sort-Object -Unique)
+	$problems = @()
+	try {
+		Invoke-Command -ComputerName $ServerList -ScriptBlock $REMOVE_STAGING_BLOCK -ArgumentList 'C:\Windows\Temp', $names -ErrorAction SilentlyContinue -ErrorVariable problems |
+			ForEach-Object { Write-CertDeployLog -Level Info -Message "Removed $_, left by an install that was stopped." -ComputerName $_.PSComputerName -LogFilePath $LogFilePath }
+	}
+	catch { $problems = @($_) }
+	foreach ($p in $problems) { Write-CertDeployLog -Level Warning -Message "Could not look for a leftover certificate file: $p" -LogFilePath $LogFilePath }
+	-not @($problems).Count
+}
+
 function Get-DeployCredential {
 	<#
     .SYNOPSIS
@@ -2950,6 +2981,18 @@ if ($MyInvocation.InvocationName -ne '.') {
 		}
 		catch {
 			Write-Error "$_" -ErrorAction Continue
+			exit 1
+		}
+	}
+
+	if ($RemoveLeftovers) {
+		try {
+			$targets = @(Get-CertDeployConfig -Path $ConfigPath | Where-Object { $_.Enabled -and -not $_.AuditOnly -and (-not $Deployment -or $Deployment -contains $_.Name) })
+			if ($targets.Count -eq 0) { throw "No enabled deployments selected in $ConfigPath." }
+			exit $(if (Remove-StagingFolder -ServerList @($targets.Servers | Sort-Object -Unique) -LogFilePath $LogPath) { 0 } else { 1 })
+		}
+		catch {
+			Write-CertDeployLog -Level Error -Message "$_" -LogFilePath $LogPath
 			exit 1
 		}
 	}

@@ -176,7 +176,7 @@ Remove-Variable cred, task
 
 Start it once by hand in Task Scheduler. Expected: last run result `0x0`. An email comes only on Mondays or when something is wrong.
 
-Keep the 1-hour limit or make it longer. Each script gets 25 minutes, and the email goes out after both. If a normal run of yours takes longer, raise `$SCRIPT_LIMIT_MINUTES` in `Invoke-CertRenewal.ps1` and the task's limit to more than twice that.
+Keep the 1-hour limit or make it longer. Each script gets 25 minutes, and the email goes out after both. If a normal run of yours takes longer, set `ScriptLimitMinutes` in `Defaults`, and the limit of the task to twice that plus 10 minutes.
 
 ## Part 2: Day to day
 
@@ -254,7 +254,8 @@ Read the `[Error]` lines in the email first. The full logs are in the `logs` fol
 | This replaced another certificate | A port had an unrelated certificate. The message has its thumbprint and name. Set `UpdateIisPorts` to `false` if that port should keep its own, then set the old one back with `netsh`. |
 | ... stopped. The end of its output | The script failed before it could log why. Read the lines below it. |
 | -Force needs one deployment | Add `-Deployment <name>`. |
-| "stopped, it was not finished after 25 minutes" | The end of the log in the email shows where it hung. Run `.\DeploySSLCert.ps1 -AuditOnly` to check the servers. |
+| "stopped, it was not finished after 25 minutes" | The end of the log in the email shows where it hung. Check with `.\DeploySSLCert.ps1 -AuditOnly`. For each server that is wrong or does not answer, run `.\DeploySSLCert.ps1 -Deployment <name> -Force`. SSRS on a port with no certificate at all has to be set by hand. |
+| This email uses the last good copy | The config could not be read, often a missing comma or quote. Fix it, then run `.\DeploySSLCert.ps1 -TestDeployment`. |
 | No Monday email | Open the task's history. Usually the account's password changed or the email secret expired. |
 
 Do not repeat a failing real request. Test with `-Deployment <name> -Staging -Force`. Without `-Force`, a second staging run can say `NotDue`, which tests nothing.

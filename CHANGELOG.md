@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.4 (2027-01-01)
+
+- **Correction to 1.4.3: the repair step in the "stopped" email was wrong.** A port that lost its certificate is not repaired by a normal run. The email and the directions now say to install again with `-Force`, and to bind SSRS by hand.
+- **A broken or missing config no longer means no email.** Each run with a config that works keeps a copy next to it, `CertDeploy.config.json.last-good`. When the config cannot be read, the email settings and the data folder come from that copy, and the email says so. The copy is made by the first good run with this version.
+- After it stops an install, the daily run removes the copy of the PFX that can be left in `C:\Windows\Temp` on a server. By hand: `.\DeploySSLCert.ps1 -RemoveLeftovers`.
+- New setting `ScriptLimitMinutes`, 25 by default.
+
 ## 1.4.3 (2027-01-01)
 
 - **A request or install that hangs no longer ends the daily run without an email.** `Invoke-CertRenewal.ps1` gives each script 25 minutes, then stops it, and the email says so with the end of its log. Before, Task Scheduler ended the whole task after 1 hour and nothing was sent.

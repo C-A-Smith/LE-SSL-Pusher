@@ -93,6 +93,7 @@ See [CertDeploy.config.sample.json](CertDeploy.config.sample.json). It holds no 
 | `DataPath` | Folder for saved secrets and logs. Default `C:\ProgramData\CertDeploy`. |
 | `AlertFrom` | Mailbox the email comes from. |
 | `AlertTo` | One or more addresses. |
+| `ScriptLimitMinutes` | Optional. Minutes the daily run gives the request and the install, each. Default 25. |
 
 A config that `DeploySSLCert.ps1` creates has example addresses in `AlertFrom` and `AlertTo`. Replace them.
 

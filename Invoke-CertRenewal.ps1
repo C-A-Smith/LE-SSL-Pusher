@@ -26,7 +26,11 @@
     email also goes out every Monday. If Monday's email does not arrive, the task has stopped.
 
     Each script gets 25 minutes. One that takes longer is stopped and the email says so. Keep the
-    time limit of the scheduled task at 1 hour or more, so the email can still go out.
+    time limit of the scheduled task at 1 hour or more, so the email can still go out. To change the
+    25 minutes, set ScriptLimitMinutes, and the limit of the task to twice that plus 10 minutes.
+
+    A run with a config that works keeps a copy of it, <config>.last-good. When the config cannot be
+    read later, the email settings and the data folder come from that copy, so the email still goes out.
 
     Logs and reports are written to <DataPath>\logs.
 
@@ -35,6 +39,7 @@
         "DataPath":  "C:\\ProgramData\\CertDeploy"
         "AlertFrom": "alerts@domain.tld"      (the Entra app must be allowed to send as it)
         "AlertTo":   [ "admin@domain.tld" ]   (one or more addresses)
+        "ScriptLimitMinutes": 25              (optional, 1 to 1440)
 
 .PARAMETER DataPath
     Data folder. Default: DataPath in the config, then C:\ProgramData\CertDeploy.
@@ -71,12 +76,30 @@ if (-not $ConfigPath) { $ConfigPath = Join-Path -Path $PSScriptRoot -ChildPath '
 # Config loader and log writer. ConfigPath is passed on because dot-sourcing sets it in this scope.
 . (Join-Path -Path $PSScriptRoot -ChildPath 'DeploySSLCert.ps1') -ConfigPath $ConfigPath
 
-$DataPath = $(if ($DataPath) { $DataPath } else { [System.IO.Path]::Combine($PSScriptRoot, (Get-CertDeployDefault -Path $ConfigPath -Name 'DataPath' -Default 'C:\ProgramData\CertDeploy')) })
-$ALERT_FROM = Get-CertDeployDefault -Path $ConfigPath -Name 'AlertFrom' -Default ''
-$ALERT_TO = @(Get-CertDeployDefault -Path $ConfigPath -Name 'AlertTo' -Default @())
+function Test-AlertSetting {
+	# True when the config can be read and has its own addresses, not the ones of a new config.
+	param([Parameter(Mandatory)][string]$Path)
+	$from = Get-CertDeployDefault -Path $Path -Name 'AlertFrom' -Default ''
+	$to = Get-CertDeployDefault -Path $Path -Name 'AlertTo' -Default ''
+	[bool]($from -and $to -and "$from" -ne $NEW_CONFIG_DEFAULTS.AlertFrom)
+}
+
+function Get-ScriptLimit {
+	# Minutes for each script: 1 to 1440, or 25 when the value is missing or not usable.
+	param($Value)
+	$minutes = 0
+	if ([int]::TryParse("$Value", [ref]$minutes) -and $minutes -ge 1 -and $minutes -le 1440) { $minutes } else { 25 }
+}
+
+# The settings come from the config, or from the last good copy when the config has none.
+$SETTINGS_PATH = if (-not (Test-AlertSetting -Path $ConfigPath) -and (Test-AlertSetting -Path "$ConfigPath.last-good")) { "$ConfigPath.last-good" } else { $ConfigPath }
+$DataPath = $(if ($DataPath) { $DataPath } else { [System.IO.Path]::Combine($PSScriptRoot, (Get-CertDeployDefault -Path $SETTINGS_PATH -Name 'DataPath' -Default 'C:\ProgramData\CertDeploy')) })
+$ALERT_FROM = Get-CertDeployDefault -Path $SETTINGS_PATH -Name 'AlertFrom' -Default ''
+$ALERT_TO = @(Get-CertDeployDefault -Path $SETTINGS_PATH -Name 'AlertTo' -Default @())
 $ALERT_FILE = 'alert.secret.xml'
 $LOW_LIFE_FRACTION = 0.25
-$SCRIPT_LIMIT_MINUTES = 25 # for each script; two of them must fit in the 1 hour of the scheduled task
+# For each script. Two of them must fit in the time limit of the scheduled task.
+$SCRIPT_LIMIT_MINUTES = Get-ScriptLimit -Value (Get-CertDeployDefault -Path $SETTINGS_PATH -Name 'ScriptLimitMinutes')
 $STOPPED_EXIT = 124 # exit code for a script that was stopped at that limit
 
 function Test-LowLife {
@@ -117,11 +140,13 @@ function Get-RunSummary {
 		[Parameter(Mandatory)][int]$DeployExit,
 		[AllowEmptyCollection()][object[]]$Certificates = @(),
 		[Parameter(Mandatory)][datetime]$Now,
-		[string[]]$Detail = @()
+		[string[]]$Detail = @(),
+		[string]$Problem # one more reason to call the run failed
 	)
 
-	$failed = $RequestExit -ne 0 -or $DeployExit -ne 0
+	$failed = $RequestExit -ne 0 -or $DeployExit -ne 0 -or $Problem
 	$lines = New-Object System.Collections.Generic.List[string]
+	if ($Problem) { $lines.Add($Problem) }
 
 	if ($Certificates.Count -eq 0) {
 		$failed = $true
@@ -251,7 +276,7 @@ function Get-RunDetail {
 	$timedOut = $ExitCode -eq $STOPPED_EXIT
 	if ($timedOut) {
 		$lines += "$Script was stopped after $SCRIPT_LIMIT_MINUTES minutes."
-		if ($Script -eq 'DeploySSLCert.ps1') { $lines += 'If it was installing, a server can be without its certificate. Run DeploySSLCert.ps1 -AuditOnly to check, and without -AuditOnly to repair.' }
+		if ($Script -eq 'DeploySSLCert.ps1') { $lines += 'If it was installing, a server can be without its certificate. Run DeploySSLCert.ps1 -AuditOnly to check. For each one that is wrong or does not answer, run DeploySSLCert.ps1 -Deployment <name> -Force. If SSRS still does not answer, bind its certificate again by hand.' }
 		if ($log) { $lines += @('The end of its log:') + @($log | Where-Object { $_.Trim() } | Select-Object -Last 10) }
 	}
 	if (Test-Path -Path $OutputPath) {
@@ -261,6 +286,15 @@ function Get-RunDetail {
 		Remove-Item -Path $OutputPath -Force
 	}
 	$lines
+}
+
+function Save-LastGoodConfig {
+	# Keeps a copy of a config that works, for the email settings. Never stops the run.
+	param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$LogFilePath)
+	if (-not (Test-AlertSetting -Path $Path)) { return }
+	try { Get-CertDeployConfig -Path $Path | Out-Null } catch { return } # the run reports this itself
+	try { Copy-Item -Path $Path -Destination "$Path.last-good" -Force -ErrorAction Stop }
+	catch { Write-CertDeployLog -Level Warning -Message "Could not keep a copy of the config: $_" -LogFilePath $LogFilePath }
 }
 
 function Invoke-RenewalRun {
@@ -288,9 +322,18 @@ function Invoke-RenewalRun {
 	$detail = @(
 		Get-RunDetail -Script 'Request-LetsEncryptCert.ps1' -ExitCode $requestExit -LogFile $requestLog -OutputPath "$requestLog.out"
 		Get-RunDetail -Script 'DeploySSLCert.ps1' -ExitCode $deployExit -LogFile $deployLog -OutputPath "$deployLog.out"
+		if ($deployExit -eq $STOPPED_EXIT -and -not $NoDeploy) {
+			$clean = Invoke-ChildScript -Script (Join-Path -Path $PSScriptRoot -ChildPath 'DeploySSLCert.ps1') -TimeoutSec 60 `
+				-Arguments @('-ConfigPath', $ConfigPath, '-RemoveLeftovers', '-LogPath', (Join-Path -Path $logFolder -ChildPath "CertCleanup_$stamp.log"), '-ReportDirectory', $logFolder)
+			if ($clean -eq 0) { 'No certificate file was left on a server.' }
+			else { 'A copy of the PFX can be left on a server. Look for C:\Windows\Temp\CertDeploy_<server> and delete it.' }
+		}
 		"Logs: $logFolder on $env:COMPUTERNAME"
 	)
-	$summary = Get-RunSummary -RequestExit $requestExit -DeployExit $deployExit -Certificates @(Get-DeploymentCertificate -ConfigPath $ConfigPath) -Now $Now -Detail $detail
+	$problem = ''
+	if ($SETTINGS_PATH -ne $ConfigPath -and $SETTINGS_PATH -eq "$ConfigPath.last-good") { $problem = "$ConfigPath could not be read, or has no AlertFrom and AlertTo. This email uses the last good copy, $SETTINGS_PATH. Fix the config." }
+	else { Save-LastGoodConfig -Path $ConfigPath -LogFilePath $runLog }
+	$summary = Get-RunSummary -RequestExit $requestExit -DeployExit $deployExit -Certificates @(Get-DeploymentCertificate -ConfigPath $ConfigPath) -Now $Now -Detail $detail -Problem $problem
 	Write-CertDeployLog -Level Info -Message "$($summary.Subject)`r`n$($summary.Body)" -LogFilePath $runLog
 
 	$emailFailed = $false

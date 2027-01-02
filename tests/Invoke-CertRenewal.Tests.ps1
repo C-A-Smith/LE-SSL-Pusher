@@ -128,6 +128,43 @@ try {
 			$script:mail | Should Match 'Install and check: stopped, it was not finished after 25 minutes'
 			$script:mail | Should Match 'asking srv9 for its bindings'
 			$script:mail | Should Match '-AuditOnly'
+			$script:mail | Should Match '-Deployment <name> -Force'
+			$script:mail | Should Match 'SSRS'
+		}
+		It 'looks for leftover certificate files only when an install was stopped' {
+			Invoke-RenewalRun @run -Now $tuesday | Out-Null
+			Assert-MockCalled Invoke-ChildScript -Times 0 -Exactly -Scope It -ParameterFilter { $Arguments -contains '-RemoveLeftovers' }
+			$script:mail = ''; $script:clean = 0
+			Mock Send-CertAlert { $script:mail = $Body }
+			Mock Invoke-ChildScript { if ($Arguments -contains '-RemoveLeftovers') { $script:clean } else { $STOPPED_EXIT } } -ParameterFilter { $Script -like '*DeploySSLCert.ps1' }
+			Invoke-RenewalRun @run -Now $tuesday | Should Be 1
+			$script:mail | Should Match 'No certificate file was left on a server'
+			$script:clean = 1
+			Invoke-RenewalRun @run -Now $tuesday | Should Be 1
+			$script:mail | Should Match 'CertDeploy_<server>'
+			Assert-MockCalled Invoke-ChildScript -Times 2 -Exactly -Scope It -ParameterFilter { $Arguments -contains '-RemoveLeftovers' -and $TimeoutSec -eq 60 }
+			Invoke-RenewalRun @run -Now $tuesday -NoDeploy | Out-Null
+			Assert-MockCalled Invoke-ChildScript -Times 2 -Exactly -Scope It -ParameterFilter { $Arguments -contains '-RemoveLeftovers' }
+			Mock Invoke-ChildScript { 0 } -ParameterFilter { $Script -like '*DeploySSLCert.ps1' }
+		}
+		It 'keeps a copy of a config that works' {
+			Remove-Item "$config.last-good" -ErrorAction SilentlyContinue
+			Invoke-RenewalRun @run -Now $tuesday | Out-Null
+			Get-Content "$config.last-good" -Raw | Should Be (Get-Content $config -Raw)
+		}
+		It 'does not keep a copy of a config with a mistake in it' {
+			$p = Save-TestConfig 'noservers.json' @(@{ Name = 'demo'; Source = 'LocalPfx'; LocalPfx = $pfx; PasswordFile = $pwFile }) @{ AlertFrom = 'alerts@demo.test'; AlertTo = @('admin@demo.test') }
+			Invoke-RenewalRun -ConfigPath $p -DataPath $workDir -Now $tuesday | Out-Null
+			Test-Path "$p.last-good" | Should Be $false
+		}
+		It 'reports a problem when the settings came from the copy' {
+			$script:mail = ''
+			Mock Send-CertAlert { $script:mail = $Body }
+			$SETTINGS_PATH = "$config.last-good"
+			Set-Content "$config.last-good" 'old copy'
+			Invoke-RenewalRun @run -Now $tuesday | Should Be 1
+			$script:mail | Should Match 'run\.json could not be read, or has no AlertFrom and AlertTo'
+			Get-Content "$config.last-good" -Raw | Should Match 'old copy'
 		}
 		It 'shows the output of a stopped script that has no log' {
 			$o = Join-Path $workDir 'nolog.out'
@@ -238,7 +275,7 @@ try {
 			param([string]$Script, [hashtable]$With)
 			$f = Join-Path (Split-Path -Parent $scriptPath) $Script
 			. $f @With
-			[pscustomobject]@{ DataPath = $DataPath; From = $ALERT_FROM; To = @($ALERT_TO) -join ',' }
+			[pscustomobject]@{ DataPath = $DataPath; From = $ALERT_FROM; To = @($ALERT_TO) -join ','; Limit = $SCRIPT_LIMIT_MINUTES }
 		}
 		foreach ($s in 'Invoke-CertRenewal.ps1', 'Request-LetsEncryptCert.ps1') {
 			It "$s takes DataPath from the config" { (Get-Setting $s @{ ConfigPath = $custom }).DataPath | Should Be 'D:\Certs' }
@@ -256,6 +293,27 @@ try {
 			"$($x.From)$($x.To)" | Should Be ''
 			$ALERT_FROM = ''
 			{ Send-CertAlert -Subject 's' -Body 'b' -DataPath $workDir } | Should Throw 'Set AlertFrom and AlertTo'
+		}
+		foreach ($case in @{ N = 'is broken'; T = '{ "Defaults": {,' }, @{ N = 'is missing'; T = $null }, @{ N = 'has the example addresses'; T = '{"Defaults":{"AlertFrom":"alerts@domain.tld","AlertTo":["admin@domain.tld"],"DataPath":"C:\\Other"}}' }) {
+			It "uses the last good copy when the config $($case.N)" {
+				$p = Join-Path $workDir 'night.json'
+				Copy-Item $custom "$p.last-good" -Force
+				Remove-Item $p -ErrorAction SilentlyContinue
+				if ($case.T) { Set-Content $p $case.T }
+				$x = Get-Setting 'Invoke-CertRenewal.ps1' @{ ConfigPath = $p }
+				"$($x.DataPath) $($x.From) $($x.To)" | Should Be 'D:\Certs from@demo.test a@demo.test,b@demo.test'
+			}
+		}
+		It 'uses the config and not the copy when the config works' {
+			$p = Save-TestConfig 'both.json' @($entry) @{ AlertFrom = 'new@demo.test'; AlertTo = @('n@demo.test') }
+			Copy-Item $custom "$p.last-good"
+			(Get-Setting 'Invoke-CertRenewal.ps1' @{ ConfigPath = $p }).From | Should Be 'new@demo.test'
+		}
+		foreach ($case in @(40, 40), @('50', 50), @(0, 25), @('soon', 25), @(5000, 25), @($null, 25)) {
+			It "gives each script $($case[1]) minutes when ScriptLimitMinutes is '$($case[0])'" {
+				$p = Save-TestConfig 'limit.json' @($entry) @{ ScriptLimitMinutes = $case[0] }
+				(Get-Setting 'Invoke-CertRenewal.ps1' @{ ConfigPath = $p }).Limit | Should Be $case[1]
+			}
 		}
 		It 'sends to every address' {
 			Mock Import-Clixml { @{ TenantId = 't'; Client = (New-Object pscredential 'c', (New-TestPassword)) } }
